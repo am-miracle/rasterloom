@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "shaders": {
+    "1": "// Sine-wave plasma driven by the Globals clock.\nstruct Globals {\n    time: f32,\n    _pad: f32,\n    resolution: vec2<f32>,\n};\n\n@group(0) @binding(0) var<uniform> globals: Globals;\n\nconst SCALE: f32 = 6.0;\nconst SPEED: f32 = 1.5;\nconst PI: f32 = 3.14159265;\n\n@fragment\nfn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n    let p = uv * SCALE;\n    let t = globals.time * SPEED;\n\n    var v = sin(p.x + t);\n    v += sin(p.y + t);\n    v += sin(p.x + p.y + t);\n\n    let cx = p.x + 0.5 * sin(t * 0.5);\n    let cy = p.y + 0.5 * cos(t * 0.33);\n    v += sin(sqrt(cx * cx + cy * cy + 1.0) + t);\n\n    let r = 0.5 + 0.5 * sin(v * PI);\n    let g = 0.5 + 0.5 * sin(v * PI + 2.094);\n    let b = 0.5 + 0.5 * sin(v * PI + 4.188);\n    return vec4<f32>(r, g, b, 1.0);\n}\n"
+  },
+  "output": 1
+}

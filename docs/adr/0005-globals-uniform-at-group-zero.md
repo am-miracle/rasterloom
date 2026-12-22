@@ -1,0 +1,5 @@
+# Shaders read time and resolution from a Globals uniform
+
+Rasterloom binds a `Globals` uniform — `time` in seconds and the preview `resolution` — at group 0, binding 0, and a fragment stage reads it by declaring the matching struct. Fixing one address for the values the app always knows keeps every shader's bind group layout identical, so the compiler builds one pipeline layout and the executor writes one buffer regardless of which shader is connected. Group 0, binding 1 is reserved for the per-shader `Params` block that a Uniform node will generate from slider declarations, so adding sliders later extends the layout instead of renumbering the bindings saved shaders already use.
+
+The declaration is optional. A shader that never mentions `Globals` still compiles against the same layout, because a pipeline layout may describe bindings its stages do not use. This extends the fragment interface in [0002](0002-provide-fullscreen-vertex-stage.md) rather than replacing it: `@location(0) uv` remains the way a shader reads its coordinates, and `globals.resolution` exists for work that needs pixels rather than normalized coordinates.

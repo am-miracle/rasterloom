@@ -1,0 +1,5 @@
+# The Preview runs a clock only for shaders that bind Globals
+
+Each preview frame costs a render and a full texture readback to reach GPUI as an image, so a gradient that cannot change must not pay for a repeating frame. After a shader compiles, Rasterloom asks naga whether it declares a binding at group 0, binding 0; if it does, the preview keeps rendering at a fixed interval with an advancing `time`, and if it does not, the single frame it already produced stands until the next edit.
+
+Declaring the uniform, rather than reading `time` in particular, is the test. Tracing which fields an entry point actually loads means walking naga's expression arena, while the declaration is one lookup in `module.global_variables`, and a shader that binds `Globals` without animating costs a loop it chose to ask for. This is why `wgpu` carries the `naga-ir` feature here: the reflection runs on source that wgpu has already accepted, so a parse failure can only mean the two disagree, and the preview treats that as "not animated" rather than as an error to show the user.
