@@ -79,7 +79,7 @@ Keyboard shortcuts are not wired up yet.
 - `src/state.rs` holds the active graph, shader selection, preview, and project status.
 - `src/graph/model.rs` defines the shader nodes and Output connection. `src/graph/io.rs` handles JSON project files.
 - `src/gpu/context.rs` initializes wgpu. `src/gpu/compiler.rs` compiles WGSL, and `src/gpu/executor.rs` renders the preview image.
-- `src/ui/workspace.rs` lays out the workspace and handles file dialogs. The pane implementations are in `canvas.rs`, `editor.rs`, and `viewport.rs`. The selected shader's Output control is in `inspector.rs`.
+- `src/ui/workspace.rs` lays out the workspace and handles file dialogs. The pane implementations are in `canvas.rs`, `editor.rs`, and `viewport.rs`. `inspector.rs` holds the active node's controls, where the Uniform node's sliders will go.
 
 Decisions behind the shader interface, the Output connection and the save format are recorded in [`docs/adr/`](docs/adr).
 
@@ -88,7 +88,11 @@ Decisions behind the shader interface, the Output connection and the save format
 - [GPUI](https://www.gpui.rs) — the hardware-accelerated UI framework from Zed Industries
 - [gpui-component](https://github.com/longbridge/gpui-component) — the editor and input widgets
 - [wgpu](https://wgpu.rs) — cross-platform graphics and compute
+- [Zed's icon set](https://github.com/zed-industries/zed/tree/main/assets/icons) — Lucide, already sized for GPUI's `svg()`
+- [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) — bundled so the UI renders identically on every machine
 
 ## License
 
 Rasterloom is available under your choice of the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE).
+
+The icons in `assets/icons/` come from Zed and are distributed under the Lucide ISC license, reproduced in [`assets/icons/LICENSES`](assets/icons/LICENSES). The fonts in `assets/fonts/` are under the SIL Open Font License, reproduced alongside them.

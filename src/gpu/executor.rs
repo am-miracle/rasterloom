@@ -8,37 +8,37 @@ use wgpu::{
     BindGroupDescriptor, BindGroupEntry, BufferDescriptor, BufferUsages, Color,
     CommandEncoderDescriptor, Extent3d, LoadOp, MapMode, Operations, PollType,
     RenderPassColorAttachment, RenderPassDescriptor, StoreOp, TexelCopyBufferInfo,
-    TexelCopyBufferLayout, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
-    TextureViewDescriptor,
+    TexelCopyBufferLayout, TextureFormat, TextureViewDescriptor,
 };
 
 use super::{
     compiler::{GLOBALS_BYTES, GLOBALS_SIZE},
-    context::Gpu,
+    context::{Gpu, Targets},
 };
 
-const WIDTH: u32 = 512;
-const HEIGHT: u32 = 320;
-// keep each readback row aligned to 256 bytes
-const ROW_BYTES: u32 = WIDTH * 4;
-
-#[expect(
-    clippy::as_conversions,
-    clippy::cast_precision_loss,
-    reason = "the preview size is a pair of exact small constants"
-)]
-const RESOLUTION: [f32; 2] = [WIDTH as f32, HEIGHT as f32];
-const FORMAT: TextureFormat = TextureFormat::Bgra8Unorm;
+pub(super) const FORMAT: TextureFormat = TextureFormat::Bgra8Unorm;
+pub(crate) const PREVIEW_FORMAT: &str = "Bgra8Unorm";
+// wgpu requires each copied row to start on a 256 byte boundary
+const ROW_ALIGN: u32 = 256;
+const SIZE_RANGE: [u32; 2] = [64, 2048];
+pub(crate) const DEFAULT_SIZE: (u32, u32) = (512, 320);
 
 pub(crate) struct Preview {
     pub image: RenderImage,
     pub animated: bool,
     pub elapsed: Duration,
+    pub size: (u32, u32),
+    pub readback_bytes: u32,
 }
 
-pub(crate) const PREVIEW_SIZE: (u32, u32) = (WIDTH, HEIGHT);
-pub(crate) const PREVIEW_FORMAT: &str = "Bgra8Unorm";
-pub(crate) const READBACK_BYTES: u32 = ROW_BYTES * HEIGHT;
+/// Clamp a measured pane to something the readback can carry, keeping the
+/// width even so the padded row maths stays tidy.
+pub(crate) fn preview_size(width: u32, height: u32) -> (u32, u32) {
+    (
+        width.clamp(SIZE_RANGE[0], SIZE_RANGE[1]) & !1,
+        height.clamp(SIZE_RANGE[0], SIZE_RANGE[1]) & !1,
+    )
+}
 
 #[derive(Default)]
 pub(crate) struct PreviewRenderer {
@@ -46,14 +46,19 @@ pub(crate) struct PreviewRenderer {
 }
 
 impl PreviewRenderer {
-    pub(crate) fn render(&self, source: &str, time: f32) -> Result<Preview, String> {
+    pub(crate) fn render(
+        &self,
+        source: &str,
+        time: f32,
+        size: (u32, u32),
+    ) -> Result<Preview, String> {
         let gpu = self
             .gpu
             .get_or_init(Gpu::new)
             .as_ref()
             .map_err(Clone::clone)?;
         let started = std::time::Instant::now();
-        let mut preview = render(gpu, source, time)?;
+        let mut preview = render(gpu, source, time, preview_size(size.0, size.1))?;
         preview.elapsed = started.elapsed();
         Ok(preview)
     }
@@ -66,17 +71,43 @@ impl PreviewRenderer {
     }
 }
 
-fn globals(time: f32) -> [u8; GLOBALS_BYTES] {
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_precision_loss,
+    reason = "the preview is clamped to 2048 px a side, exact in f32"
+)]
+fn globals(time: f32, size: (u32, u32)) -> [u8; GLOBALS_BYTES] {
     let mut bytes = [0; GLOBALS_BYTES];
     bytes[..4].copy_from_slice(&time.to_ne_bytes());
-    bytes[8..12].copy_from_slice(&RESOLUTION[0].to_ne_bytes());
-    bytes[12..].copy_from_slice(&RESOLUTION[1].to_ne_bytes());
+    bytes[8..12].copy_from_slice(&(size.0 as f32).to_ne_bytes());
+    bytes[12..].copy_from_slice(&(size.1 as f32).to_ne_bytes());
     bytes
 }
 
-fn render(gpu: &Gpu, source: &str, time: f32) -> Result<Preview, String> {
+// rows leave the GPU padded; copy them back down to a tight rgba image
+fn tighten(padded: &[u8], row_bytes: u32, padded_row: u32, height: u32) -> Vec<u8> {
+    let row = usize::try_from(row_bytes).unwrap_or(0);
+    let stride = usize::try_from(padded_row).unwrap_or(0);
+    let rows = usize::try_from(height).unwrap_or(0);
+    let mut tight = Vec::with_capacity(row * rows);
+    for index in 0..rows {
+        let start = index * stride;
+        tight.extend_from_slice(&padded[start..start + row]);
+    }
+    tight
+}
+
+fn render(
+    gpu: &Gpu,
+    source: &str,
+    time: f32,
+    (width, height): (u32, u32),
+) -> Result<Preview, String> {
     let device = &gpu.device;
     let shader = gpu.compiler.compile(device, source, FORMAT)?;
+    let row_bytes = width * 4;
+    let padded_row = row_bytes.div_ceil(ROW_ALIGN) * ROW_ALIGN;
+    let readback_bytes = padded_row * height;
 
     let uniforms = device.create_buffer(&BufferDescriptor {
         label: Some("Rasterloom globals"),
@@ -84,7 +115,8 @@ fn render(gpu: &Gpu, source: &str, time: f32) -> Result<Preview, String> {
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    gpu.queue.write_buffer(&uniforms, 0, &globals(time));
+    gpu.queue
+        .write_buffer(&uniforms, 0, &globals(time, (width, height)));
     let bindings = device.create_bind_group(&BindGroupDescriptor {
         label: Some("Rasterloom globals"),
         layout: gpu.compiler.globals(),
@@ -95,27 +127,12 @@ fn render(gpu: &Gpu, source: &str, time: f32) -> Result<Preview, String> {
     });
 
     let size = Extent3d {
-        width: WIDTH,
-        height: HEIGHT,
+        width,
+        height,
         depth_or_array_layers: 1,
     };
-    let texture = device.create_texture(&TextureDescriptor {
-        label: Some("Rasterloom preview texture"),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: TextureDimension::D2,
-        format: FORMAT,
-        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    let buffer = device.create_buffer(&BufferDescriptor {
-        label: Some("Rasterloom preview readback"),
-        size: u64::from(READBACK_BYTES),
-        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    // the same pane size comes back every frame, so keep the pair around
+    let Targets { texture, buffer } = gpu.targets(size, u64::from(readback_bytes));
     let view = texture.create_view(&TextureViewDescriptor::default());
     let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
     {
@@ -141,8 +158,8 @@ fn render(gpu: &Gpu, source: &str, time: f32) -> Result<Preview, String> {
             buffer: &buffer,
             layout: TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(ROW_BYTES),
-                rows_per_image: Some(HEIGHT),
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(height),
             },
         },
         size,
@@ -171,12 +188,17 @@ fn render(gpu: &Gpu, source: &str, time: f32) -> Result<Preview, String> {
     let bytes = slice
         .get_mapped_range()
         .map_err(|error| error.to_string())?;
-    let pixels = RgbaImage::from_raw(WIDTH, HEIGHT, bytes.to_vec())
+    let tight = tighten(&bytes, row_bytes, padded_row, height);
+    drop(bytes);
+    buffer.unmap();
+    let pixels = RgbaImage::from_raw(width, height, tight)
         .ok_or("GPU returned a preview with an unexpected size")?;
     Ok(Preview {
         image: RenderImage::new([Frame::new(pixels)]),
         animated: shader.animated,
         elapsed: Duration::ZERO,
+        size: (width, height),
+        readback_bytes,
     })
 }
 
@@ -191,20 +213,44 @@ mod tests {
         let project = Project::new();
         let source = project.source(project.output().unwrap()).unwrap();
         let renderer = PreviewRenderer::default();
-        let preview = renderer.render(source, 0.0).unwrap();
+        let preview = renderer.render(source, 0.0, DEFAULT_SIZE).unwrap();
         assert!(!preview.animated, "the gradient does not bind Globals");
         let bytes = preview.image.as_bytes(0).unwrap();
         let first = &bytes[..4];
-        let right = usize::try_from(ROW_BYTES - 4).unwrap_or(0);
-        assert_eq!(bytes.len(), usize::try_from(READBACK_BYTES).unwrap_or(0));
+        let right = usize::try_from(DEFAULT_SIZE.0 * 4 - 4).unwrap_or(0);
+        assert_eq!(preview.size, DEFAULT_SIZE);
+        assert_eq!(
+            bytes.len(),
+            usize::try_from(DEFAULT_SIZE.0 * DEFAULT_SIZE.1 * 4).unwrap_or(0)
+        );
         assert!(first[0] > first[2], "left edge should be blue");
         assert!(
             bytes[right + 2] > bytes[right],
             "right edge should be amber"
         );
 
-        assert!(renderer.render("@fragment fn", 0.0).is_err());
-        assert!(renderer.render(source, 0.0).is_ok());
+        assert!(renderer.render("@fragment fn", 0.0, DEFAULT_SIZE).is_err());
+        assert!(renderer.render(source, 0.0, DEFAULT_SIZE).is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn reads_back_a_width_whose_rows_need_padding() {
+        // 300 px is 1200 bytes a row, which the GPU pads out to 1280
+        let size = (300, 200);
+        let project = Project::new();
+        let source = project.source(project.output().unwrap()).unwrap();
+        let preview = PreviewRenderer::default()
+            .render(source, 0.0, size)
+            .unwrap();
+        let bytes = preview.image.as_bytes(0).unwrap();
+        assert_eq!(preview.size, size);
+        assert_eq!(bytes.len(), 300 * 200 * 4, "padding should be stripped");
+        assert_eq!(preview.readback_bytes, 1280 * 200);
+        // the gradient starts blue on the left and ends amber on the right
+        let last = bytes.len() - 4;
+        assert!(bytes[0] > bytes[2], "left edge should be blue");
+        assert!(bytes[last + 2] > bytes[last], "right edge should be amber");
     }
 
     #[test]
@@ -225,9 +271,9 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 }
 ";
         let renderer = PreviewRenderer::default();
-        let first = renderer.render(source, 0.0).unwrap();
+        let first = renderer.render(source, 0.0, DEFAULT_SIZE).unwrap();
         assert!(first.animated);
-        let later = renderer.render(source, 1.5).unwrap();
+        let later = renderer.render(source, 1.5, DEFAULT_SIZE).unwrap();
         assert_ne!(
             first.image.as_bytes(0).unwrap(),
             later.image.as_bytes(0).unwrap(),

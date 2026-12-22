@@ -1,7 +1,8 @@
 //! renders shader previews through wgpu
 
+mod buffer_viz;
 mod compiler;
 mod context;
 mod executor;
 
-pub(crate) use executor::{PREVIEW_FORMAT, PREVIEW_SIZE, PreviewRenderer, READBACK_BYTES};
+pub(crate) use executor::{DEFAULT_SIZE, PREVIEW_FORMAT, PreviewRenderer, preview_size};

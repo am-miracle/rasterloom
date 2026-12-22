@@ -1,52 +1,29 @@
-//! shows the selected shader and controls its connection to output
+//! controls for the active node: its identity now, its uniforms once a
+//! Uniform node can declare them
 
-use gpui::{Context, Div, div, prelude::*, rgb};
+use gpui::{Div, div, prelude::*, px, rgb};
 
 use crate::graph::ShaderId;
 
-use super::{BORDER, MUTED, Workspace};
+use super::{BORDER, MONO_FONT, MUTED, SMALL_SIZE};
 
-impl Workspace {
-    pub(super) fn inspector(&self, shader: ShaderId, cx: &mut Context<'_, Self>) -> Div {
-        let connected = self.project.output() == Some(shader);
-
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .text_xs()
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .child(super::icon("file", MUTED))
-            .child(
-                div()
-                    .flex_1()
-                    .truncate()
-                    .text_color(rgb(MUTED))
-                    .child(format!(
-                        "fragment-shader-{shader}.wgsl{}",
-                        if connected { " · connected" } else { "" }
-                    )),
-            )
-            .child(
-                super::icon_button(
-                    "inspector-run",
-                    "play",
-                    "Run",
-                    if connected {
-                        self.control()
-                    } else {
-                        super::Control::Disabled
-                    },
-                )
-                .flex_none()
-                .border_1()
-                .border_color(rgb(BORDER))
-                .on_click(cx.listener(move |workspace, _, window, cx| {
-                    workspace.rerun(window, cx);
-                })),
-            )
-    }
+pub(super) fn active_node(shader: ShaderId) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .font_family(MONO_FONT)
+        .text_size(px(SMALL_SIZE))
+        .border_b_1()
+        .border_color(rgb(BORDER))
+        .child(super::icon("file_code", MUTED))
+        .child(
+            div()
+                .flex_1()
+                .truncate()
+                .text_color(rgb(MUTED))
+                .child(format!("fragment-shader-{shader}.wgsl")),
+        )
 }
