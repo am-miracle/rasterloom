@@ -1,8 +1,8 @@
 //! reports render timing, shader state and the gpu behind the preview
 
-use gpui::{Context, Div, div, prelude::*, rgb};
+use gpui::{Context, Div, div, prelude::*, px, rgb};
 
-use super::{BORDER, ERROR, MUTED, OK, PANEL, Workspace};
+use super::{BORDER, CHROME, ERROR, MONO_FONT, MUTED, OK, SMALL_SIZE, Workspace};
 
 // the checkout this graph is being edited in, read once at startup
 pub(super) fn checkout_branch() -> Option<String> {
@@ -47,10 +47,12 @@ impl Workspace {
             .px_4()
             .py_2()
             .overflow_hidden()
-            .bg(rgb(PANEL))
+            .bg(rgb(CHROME))
             .border_t_1()
             .border_color(rgb(BORDER))
-            .text_xs()
+            // metrics line up column-wise as they tick
+            .font_family(MONO_FONT)
+            .text_size(px(SMALL_SIZE))
             .text_color(rgb(MUTED))
             .child(format!("Rasterloom v{}", env!("CARGO_PKG_VERSION")))
             .child(dot())

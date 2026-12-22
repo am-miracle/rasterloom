@@ -1,16 +1,15 @@
 //! the toolbar: file menus, the preset chip and the Run button
 
-use gpui::{Context, Div, Window, deferred, div, prelude::*, px, rgb};
-
-use std::path::Path;
+use gpui::{
+    Context, Div, FontWeight, MouseButton, MouseDownEvent, Window, deferred, div, prelude::*, px,
+    rgb,
+};
 
 use crate::graph::ShaderId;
 
 use super::{
-    ACCENT, BORDER, MUTED, PANEL, Workspace,
-    files::{FileAction, Unsaved},
-    icon_button,
-    presets::PRESETS,
+    ACCENT, BORDER, CHROME, CONTROL, LABEL_SIZE, MUTED, PANEL, Workspace, files::FileAction,
+    icon_button, presets::PRESETS,
 };
 
 impl Workspace {
@@ -21,6 +20,7 @@ impl Workspace {
                 ("New", Action::File(FileAction::New)),
                 ("Open…", Action::File(FileAction::Open)),
                 ("Save", Action::File(FileAction::Save)),
+                ("Quit", Action::Quit),
             ],
             Menu::Edit => vec![
                 ("Add Fragment Shader", Action::AddShader),
@@ -51,6 +51,12 @@ impl Workspace {
                 cx.notify();
             }
             Action::RemoveShader(None) => cx.notify(),
+            // an unsaved graph prompts first and quits from that answer instead
+            Action::Quit => {
+                if self.can_close(window, cx) {
+                    cx.quit();
+                }
+            }
         }
     }
 
@@ -60,7 +66,7 @@ impl Workspace {
             .relative()
             .child(
                 icon_button(menu.label(), menu.glyph(), menu.label(), self.control())
-                    .when(open, |button| button.bg(rgb(BORDER)))
+                    .when(open, |button| button.bg(rgb(CONTROL)))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.menu = if view.menu == Some(menu) {
                             None
@@ -90,24 +96,24 @@ impl Workspace {
                                 .rounded_sm()
                                 .px_2()
                                 .py_1()
-                                .text_xs()
+                                .text_size(px(LABEL_SIZE))
                                 .cursor_pointer()
                                 .hover(|style| style.bg(rgb(BORDER)))
                                 .child(label)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.run_action(action, window, cx);
-                                }))
+                                // mouse down, so the dismissal below cannot
+                                // retire this item before a click lands on it
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |view, _, window, cx| {
+                                        view.run_action(action, window, cx);
+                                    }),
+                                )
                         })),
                 ))
             })
     }
 
     pub(super) fn toolbar(&self, cx: &mut Context<'_, Self>) -> Div {
-        let name = self.path.as_deref().and_then(Path::file_name).map_or_else(
-            || "Untitled".into(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        let dirty = self.unsaved() == Unsaved::Dirty;
         div()
             .flex()
             .flex_wrap()
@@ -115,27 +121,38 @@ impl Workspace {
             .gap_1()
             .px_3()
             .py_2()
-            .bg(rgb(PANEL))
+            .bg(rgb(CHROME))
             .border_b_1()
             .border_color(rgb(BORDER))
+            .on_mouse_down_out(cx.listener(|view, _: &MouseDownEvent, _, cx| {
+                if view.menu.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .child(self.menu_button(Menu::File, cx))
             .child(self.menu_button(Menu::Edit, cx))
             .child(self.menu_button(Menu::Graph, cx))
             .child(
-                icon_button("run", "play_outlined", "Run", self.runnable())
-                    .on_click(cx.listener(|view, _, window, cx| view.rerun(window, cx))),
+                icon_button("run", "play_outlined", "Run", self.runnable()).on_click(cx.listener(
+                    |view, _, window, cx| {
+                        view.menu = None;
+                        view.rerun(window, cx);
+                    },
+                )),
             )
             .child(
                 icon_button("save", "download", "Save", self.control()).on_click(cx.listener(
                     |view, _, window, cx| {
+                        view.menu = None;
                         view.file_action(FileAction::Save, window, cx);
                     },
                 )),
             )
             .child(
                 icon_button("toggle-preview", "eye", "Preview", self.control())
-                    .when(self.panel.visible, |button| button.bg(rgb(BORDER)))
+                    .when(self.panel.visible, |button| button.bg(rgb(CONTROL)))
                     .on_click(cx.listener(|view, _, window, cx| {
+                        view.menu = None;
                         if view.panel.visible {
                             view.close_preview(cx);
                         } else {
@@ -144,7 +161,7 @@ impl Workspace {
                     })),
             )
             .child(div().w(px(1.0)).h(px(16.0)).mx_2().bg(rgb(BORDER)))
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Preset:"))
+            .child(div().text_color(rgb(MUTED)).child("Preset:"))
             .children(PRESETS.iter().map(|(label, source)| {
                 div()
                     .id(gpui::SharedString::from(*label))
@@ -156,30 +173,18 @@ impl Workspace {
                     .border_color(rgb(BORDER))
                     .px_2()
                     .py_1()
-                    .text_xs()
+                    .text_size(px(LABEL_SIZE))
+                    .font_weight(FontWeight::MEDIUM)
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(BORDER)))
                     .child(super::icon("blocks", ACCENT))
                     .child(*label)
                     .child(super::icon("chevron_down", MUTED))
                     .on_click(cx.listener(move |view, _, window, cx| {
+                        view.menu = None;
                         view.load_preset(source, window, cx);
                     }))
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .justify_center()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(format!(
-                        "Rasterloom — {name}{}",
-                        if dirty { " •" } else { "" }
-                    )),
-            )
     }
 }
 
@@ -216,4 +221,5 @@ enum Action {
     Connect(Option<ShaderId>),
     ResetLayout,
     ResetZoom,
+    Quit,
 }

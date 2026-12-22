@@ -12,21 +12,44 @@ mod viewport;
 mod wires;
 mod workspace;
 
-use gpui::{Div, ElementId, IntoElement, div, prelude::*, px, rgb, svg};
+use gpui::{Div, ElementId, FontWeight, IntoElement, div, prelude::*, px, rgb, svg};
 
 use crate::{graph::ShaderId, state::Workspace};
 
 pub(crate) use canvas::Node;
 pub(crate) use toolbar::Menu;
 
-const BACKGROUND: u32 = 0x0d_1117;
+// surfaces, deepest first
+const CHROME: u32 = 0x0d_1117;
+const SURFACE: u32 = 0x11_151c;
 const PANEL: u32 = 0x16_1b22;
-const BORDER: u32 = 0x30_363d;
-const TEXT: u32 = 0xe6_edf3;
-const MUTED: u32 = 0x9b_a6b2;
-const ACCENT: u32 = 0x80_baff;
-const ERROR: u32 = 0xff_a298;
-const OK: u32 = 0x5a_d68b;
+const CARD: u32 = 0x1c_212b;
+const CONTROL: u32 = 0x25_2c38;
+
+const BORDER: u32 = 0x2d_3545;
+pub(super) const GRID: u32 = 0x2a_3140;
+
+const TEXT: u32 = 0xe2_e8f0;
+const MUTED: u32 = 0x64_748b;
+const ACCENT: u32 = 0x38_bdf8;
+const OK: u32 = 0x22_c55e;
+// the palette names no failure colour, so this is the matching red of its family
+const ERROR: u32 = 0xf8_7171;
+
+// node headers carry their own tint and edge so a card's kind reads at a glance
+const SHADER_TINT: u32 = 0x5c_3419;
+const SHADER_EDGE: u32 = 0xd9_7706;
+const OUTPUT_TINT: u32 = 0x2e_2249;
+const OUTPUT_EDGE: u32 = 0x8b_5cf6;
+
+const UI_FONT: &str = "Inter";
+const MONO_FONT: &str = "JetBrains Mono";
+
+const TITLE_SIZE: f32 = 13.0;
+const LABEL_SIZE: f32 = 12.0;
+const CODE_SIZE: f32 = 13.0;
+const SMALL_SIZE: f32 = 11.0;
+const CODE_LINE_HEIGHT: f32 = 1.45;
 
 /// Whether a control responds, so callers pass intent rather than a bare flag.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,7 +100,7 @@ fn pane(title: &'static str, glyph: &'static str, trailing: impl IntoElement) ->
         .flex_col()
         .size_full()
         .min_w_0()
-        .bg(rgb(BACKGROUND))
+        .bg(rgb(SURFACE))
         .child(
             div()
                 .flex()
@@ -88,9 +111,10 @@ fn pane(title: &'static str, glyph: &'static str, trailing: impl IntoElement) ->
                 .bg(rgb(PANEL))
                 .border_b_1()
                 .border_color(rgb(BORDER))
-                .text_xs()
+                .text_size(px(TITLE_SIZE))
+                .font_weight(FontWeight::SEMIBOLD)
                 .child(icon(glyph, MUTED))
-                .child(div().flex_1().child(title))
+                .child(div().flex_1().min_w_0().truncate().child(title))
                 .child(trailing),
         )
 }
@@ -106,7 +130,7 @@ fn empty(message: &'static str) -> Div {
         .items_center()
         .justify_center()
         .p_4()
-        .text_sm()
+        .text_size(px(LABEL_SIZE))
         .text_color(rgb(MUTED))
         .child(message)
 }
@@ -125,13 +149,12 @@ fn button(
         .rounded_md()
         .px_2()
         .py_1()
-        .text_xs()
-        .bg(rgb(BORDER))
+        .text_size(px(LABEL_SIZE))
+        .font_weight(FontWeight::MEDIUM)
+        .bg(rgb(CONTROL))
         .text_color(rgb(if disabled { MUTED } else { TEXT }))
         .when(!disabled, |button| {
-            button
-                .cursor_pointer()
-                .hover(|style| style.bg(rgb(0x41_4b59)))
+            button.cursor_pointer().hover(|style| style.bg(rgb(BORDER)))
         })
         .child(label.into())
 }
@@ -152,10 +175,13 @@ fn icon_button(
         .rounded_md()
         .px_2()
         .py_1()
-        .text_xs()
+        .text_size(px(LABEL_SIZE))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(tint))
         .when(!disabled, |button| {
-            button.cursor_pointer().hover(|style| style.bg(rgb(PANEL)))
+            button
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(CONTROL)))
         })
         .child(icon(glyph, tint))
         .child(label.into())

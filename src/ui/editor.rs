@@ -5,7 +5,7 @@ use gpui_component::input::{Input, InputEvent, InputState};
 
 use crate::{graph::ShaderId, state::Editor};
 
-use super::{ERROR, PANEL, Workspace, empty, pane};
+use super::{CODE_LINE_HEIGHT, CODE_SIZE, ERROR, MONO_FONT, PANEL, Workspace, empty, pane};
 
 impl Workspace {
     pub(super) fn select_shader(
@@ -53,12 +53,20 @@ impl Workspace {
         editor
             .child(super::inspector::active_node(active.shader))
             .child(
-                div().flex_1().min_h_0().overflow_hidden().px_2().child(
-                    Input::new(&active.input)
-                        .appearance(false)
-                        .disabled(self.file_busy)
-                        .h_full(),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .px_2()
+                    .font_family(MONO_FONT)
+                    .text_size(px(CODE_SIZE))
+                    .line_height(px(CODE_SIZE * CODE_LINE_HEIGHT))
+                    .child(
+                        Input::new(&active.input)
+                            .appearance(false)
+                            .disabled(self.file_busy)
+                            .h_full(),
+                    ),
             )
             .when(self.project.output() == Some(active.shader), |editor| {
                 editor.children(self.diagnostic.as_ref().map(|message| {
@@ -68,7 +76,7 @@ impl Workspace {
                         .overflow_y_scroll()
                         .p_3()
                         .bg(rgb(PANEL))
-                        .text_sm()
+                        .font_family(MONO_FONT)
                         .text_color(rgb(ERROR))
                         .whitespace_normal()
                         .child(message.clone())

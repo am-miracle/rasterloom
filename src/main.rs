@@ -8,8 +8,8 @@ mod ui;
 use std::borrow::Cow;
 
 use gpui::{
-    App, AppContext, Application, AssetSource, Bounds, Result, SharedString, TitlebarOptions,
-    WindowBounds, WindowOptions, px, size,
+    App, AppContext, Application, AssetSource, Bounds, KeyBinding, Menu, MenuItem, Result,
+    SharedString, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 use gpui_component::{Root, Theme, ThemeMode};
 
@@ -43,6 +43,18 @@ const ICONS: &[(&str, &[u8])] = icons![
     "warning.svg",
 ];
 
+/// Quits Rasterloom, from the application menu, the File menu or ⌘Q.
+#[derive(Clone, Debug, Default, PartialEq, Eq, gpui::Action)]
+#[action(namespace = rasterloom)]
+pub(crate) struct Quit;
+
+// bundled so Rasterloom reads the same whatever fonts a machine happens to have
+const FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+];
+
 struct Icons;
 
 impl AssetSource for Icons {
@@ -66,6 +78,30 @@ fn main() {
     Application::new().with_assets(Icons).run(|cx: &mut App| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        #[expect(
+            clippy::print_stderr,
+            reason = "the window is not open yet and the crate has no logger"
+        )]
+        if let Err(error) = cx
+            .text_system()
+            .add_fonts(FONTS.iter().map(|font| Cow::Borrowed(*font)).collect())
+        {
+            // the OS fallback still renders, so a missing face is not fatal
+            eprintln!("Rasterloom could not load its bundled fonts: {error}");
+        }
+        cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.set_menus(vec![Menu {
+            name: "Rasterloom".into(),
+            items: vec![MenuItem::action("Quit Rasterloom", Quit)],
+        }]);
+        // gpui keeps running without windows, so the last one closing ends the app
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         let bounds = Bounds::centered(None, size(px(1200.0), px(760.0)), cx);
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {

@@ -9,7 +9,7 @@ use gpui::{
 
 use crate::{gpu::preview_size, state::Scale};
 
-use super::{BORDER, ERROR, MUTED, PANEL, Workspace, empty, icon, pane};
+use super::{BORDER, ERROR, MONO_FONT, MUTED, PANEL, SMALL_SIZE, Workspace, empty, icon, pane};
 
 /// Whether a preview waits for typing to settle or starts at once, so Run
 /// feels immediate while keystrokes still coalesce.
@@ -190,7 +190,8 @@ impl Workspace {
                                     .py_1()
                                     .rounded_md()
                                     .bg(rgba(0x0d11_17cc))
-                                    .text_xs()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(SMALL_SIZE))
                                     .text_color(rgb(if stale { ERROR } else { MUTED }))
                                     .child(if stale {
                                         "Output (Texture2D) · last good frame".to_owned()
@@ -223,7 +224,7 @@ impl Workspace {
                             .overflow_y_scroll()
                             .p_3()
                             .bg(rgb(PANEL))
-                            .text_sm()
+                            .font_family(MONO_FONT)
                             .text_color(rgb(ERROR))
                             .child(error.clone())
                     }))

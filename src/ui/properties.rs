@@ -4,7 +4,7 @@ use gpui::{Context, Div, SharedString, deferred, div, prelude::*, px, rgb};
 
 use crate::{gpu::PREVIEW_FORMAT, graph::ShaderId, state::Scale};
 
-use super::{ACCENT, BORDER, MUTED, PANEL, TEXT, Workspace, shader_name};
+use super::{ACCENT, BORDER, CONTROL, LABEL_SIZE, MUTED, PANEL, TEXT, Workspace, shader_name};
 
 impl Workspace {
     // choosing a target here is the same rewire as the canvas port dots
@@ -20,21 +20,25 @@ impl Workspace {
 
         div()
             .relative()
+            .min_w_0()
             .child(
                 div()
                     .id("target-select")
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .min_w_0()
                     .rounded_md()
                     .border_1()
                     .border_color(rgb(BORDER))
                     .px_2()
                     .py_1()
                     .cursor_pointer()
+                    .bg(rgb(CONTROL))
                     .hover(|style| style.bg(rgb(BORDER)))
                     .text_color(rgb(if connected.is_some() { TEXT } else { MUTED }))
-                    .child(label)
+                    // the target name is what gives way when the pane narrows
+                    .child(div().min_w_0().truncate().child(label))
                     .child(super::icon("chevron_down", MUTED))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.panel.target_menu = !view.panel.target_menu;
@@ -87,29 +91,37 @@ impl Workspace {
                 .rounded_md()
                 .border_1()
                 .border_color(rgb(BORDER))
+                .bg(rgb(CONTROL))
                 .px_2()
                 .py_1()
                 .text_color(rgb(if active { TEXT } else { MUTED }))
                 .child(label)
         };
         div()
+            .flex()
+            .flex_col()
+            .gap_2()
             .m_3()
+            .p_3()
             .rounded_lg()
             .border_1()
             .border_color(rgb(BORDER))
             .bg(rgb(PANEL))
-            .text_xs()
+            .text_size(px(LABEL_SIZE))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .px_3()
-                    .py_2()
-                    .child(div().flex_1().child("Node Properties"))
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().truncate().child("Node Properties"))
                     .child(
                         div()
                             .id("close-properties")
+                            .flex_none()
+                            .rounded_sm()
+                            .p_0p5()
                             .cursor_pointer()
+                            .hover(|style| style.bg(rgb(BORDER)))
                             .child(super::icon("close", MUTED))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.panel.properties = false;
@@ -120,33 +132,49 @@ impl Workspace {
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .px_3()
-                    .pb_3()
-                    .child(div().text_color(rgb(MUTED)).child("Target:"))
-                    .child(self.target_select(target, cx))
-                    .child(chip(PREVIEW_FORMAT.to_owned(), false))
+                    .min_w_0()
                     .child(
                         div()
-                            .id("fit-actual")
-                            .cursor_pointer()
-                            .child(chip("100%".to_owned(), self.panel.scale == Scale::Actual))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.panel.scale = Scale::Actual;
-                                cx.notify();
-                            })),
+                            .flex()
+                            .flex_1()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(div().flex_none().text_color(rgb(MUTED)).child("Target:"))
+                            .child(self.target_select(target, cx)),
                     )
                     .child(
                         div()
-                            .id("fit-contain")
-                            .cursor_pointer()
-                            .child(chip("Fit".to_owned(), self.panel.scale == Scale::Fit))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.panel.scale = Scale::Fit;
-                                cx.notify();
-                            })),
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1p5()
+                            .child(chip(PREVIEW_FORMAT.to_owned(), false))
+                            .child(
+                                div()
+                                    .id("fit-actual")
+                                    .cursor_pointer()
+                                    .child(chip(
+                                        "100%".to_owned(),
+                                        self.panel.scale == Scale::Actual,
+                                    ))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.panel.scale = Scale::Actual;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("fit-contain")
+                                    .cursor_pointer()
+                                    .child(chip("Fit".to_owned(), self.panel.scale == Scale::Fit))
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.panel.scale = Scale::Fit;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
     }

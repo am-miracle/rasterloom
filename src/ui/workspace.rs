@@ -11,7 +11,10 @@ use crate::{
     state::{PreviewPanel, Scale},
 };
 
-use super::{BACKGROUND, BORDER, ERROR, TEXT, Workspace, status::checkout_branch, viewport::Start};
+use super::{
+    BORDER, ERROR, LABEL_SIZE, SURFACE, TEXT, UI_FONT, Workspace, status::checkout_branch,
+    viewport::Start,
+};
 
 impl Workspace {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
@@ -68,14 +71,15 @@ impl Render for Workspace {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(BACKGROUND))
+            .bg(rgb(SURFACE))
             .text_color(rgb(TEXT))
+            .font_family(UI_FONT)
+            .text_size(px(LABEL_SIZE))
             .child(self.toolbar(cx))
             .children(self.file_error.as_ref().map(|error| {
                 div()
                     .px_4()
                     .py_2()
-                    .text_sm()
                     .text_color(rgb(ERROR))
                     .child(error.clone())
             }))
