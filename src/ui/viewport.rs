@@ -1,6 +1,10 @@
 //! schedules preview renders and displays the last successful frame
 
-use std::{rc::Rc, sync::Arc, time::Duration};
+use std::{
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     Context, Div, IntoElement, ObjectFit, Pixels, StyledImage, Window, canvas, div, img,
@@ -11,8 +15,7 @@ use crate::{gpu::preview_size, state::Scale};
 
 use super::{BORDER, ERROR, MONO_FONT, MUTED, PANEL, SMALL_SIZE, Workspace, empty, icon, pane};
 
-/// Whether a preview waits for typing to settle or starts at once, so Run
-/// feels immediate while keystrokes still coalesce.
+/// Whether a preview waits for typing to settle or starts at once.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Start {
     Debounced,
@@ -33,10 +36,33 @@ fn px_to_pixels(value: Pixels, scale: f32) -> u32 {
     (f32::from(value) * scale).max(0.0) as u32
 }
 
+/// The deadline for the next frame and the wait until it. A render that
+/// overran its slot gets no wait and sets the next deadline from now.
+fn next_frame(deadline: Instant, now: Instant) -> (Instant, Duration) {
+    let next = deadline + FRAME;
+    if next > now {
+        (next, next - now)
+    } else {
+        (now, Duration::ZERO)
+    }
+}
+
+/// Frames a second from the gap between publications, and the render cost.
+fn frame_rate(gap: Duration, render: Duration) -> (f32, f32) {
+    let period = gap.as_secs_f32() * 1000.0;
+    (
+        1000.0 / period.max(f32::EPSILON),
+        render.as_secs_f32() * 1000.0,
+    )
+}
+
 impl Workspace {
     pub(super) fn clear_preview(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.preview_task = None;
         self.diagnostic = None;
+        self.rendering = false;
+        self.frame_rate = None;
+        self.readback_bytes = 0;
         if let Some(frame) = self.frame.take() {
             cx.drop_image(frame, Some(window));
         }
@@ -52,17 +78,37 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<'_, Self>,
     ) {
-        // a hidden pane has nothing to show, so stop paying for frames
+        let connected = self
+            .project
+            .output()
+            .and_then(|id| self.project.source(id))
+            .map(ToOwned::to_owned);
+        // hidden: still compile for the diagnostic, but render no frames
         if !self.panel.visible {
-            self.preview_task = None;
             self.frame_rate = None;
+            self.rendering = false;
+            self.preview_task = connected.map(|source| {
+                let renderer = Arc::clone(&self.renderer);
+                cx.spawn_in(window, async move |workspace, cx| {
+                    if start == Start::Debounced {
+                        cx.background_executor().timer(DEBOUNCE).await;
+                    }
+                    let result = cx
+                        .background_spawn(async move { renderer.validate(&source) })
+                        .await;
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.diagnostic = result.err();
+                        cx.notify();
+                    });
+                })
+            });
             cx.notify();
             return;
         }
-        let Some(source) = self.project.output().and_then(|id| self.project.source(id)) else {
+        let Some(source) = connected else {
             return;
         };
-        let source = source.to_owned();
+        self.rendering = true;
         let renderer = Arc::clone(&self.renderer);
         let clock = self.clock;
         let pane = Rc::clone(&self.preview_pane);
@@ -71,6 +117,9 @@ impl Workspace {
             if start == Start::Debounced {
                 cx.background_executor().timer(DEBOUNCE).await;
             }
+            // deadlines, not sleeps, hold the interval ADR 0006 asks for
+            let mut deadline = Instant::now();
+            let mut published: Option<Instant> = None;
             loop {
                 let source = source.clone();
                 let renderer = Arc::clone(&renderer);
@@ -81,6 +130,9 @@ impl Workspace {
                     .await;
                 let animated = result.as_ref().is_ok_and(|preview| preview.animated);
                 let elapsed = result.as_ref().ok().map(|preview| preview.elapsed);
+                // measured frame to frame, not around the render
+                let at = Instant::now();
+                let gap = published.replace(at).map(|previous| at - previous);
                 let shown = cx.update(|window, cx| {
                     workspace.update(cx, |workspace, cx| {
                         match result {
@@ -96,32 +148,51 @@ impl Workspace {
                             // keep the last successful frame when an edit fails
                             Err(error) => workspace.diagnostic = Some(error),
                         }
-                        workspace.frame_rate = elapsed.filter(|_| animated).map(|elapsed| {
-                            let ms = elapsed.as_secs_f32() * 1000.0;
-                            let budget = ms.max(FRAME.as_secs_f32() * 1000.0);
-                            (1000.0 / budget, ms)
-                        });
+                        workspace.frame_rate = elapsed
+                            .filter(|_| animated)
+                            .zip(gap)
+                            .map(|(elapsed, gap)| frame_rate(gap, elapsed));
                         cx.notify();
                     })
                 });
-                if !animated || shown.is_err() {
+                if shown.is_err() {
                     break;
                 }
-                cx.background_executor().timer(FRAME).await;
+                // a resize mid-render still owes one frame at the new size
+                if !animated && pane.get() == size {
+                    let _ = workspace.update(cx, |workspace, _| workspace.rendering = false);
+                    break;
+                }
+                let (next, wait) = next_frame(deadline, Instant::now());
+                deadline = next;
+                if !wait.is_zero() {
+                    cx.background_executor().timer(wait).await;
+                }
             }
         }));
         cx.notify();
     }
 
-    fn measure_pane(&self) -> impl IntoElement {
+    // the next frame renders at the size this reports
+    fn measure_pane(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let pane = Rc::clone(&self.preview_pane);
+        let workspace = cx.entity().downgrade();
         canvas(
-            move |bounds, window, _| {
+            move |bounds, window, cx| {
                 let scale = window.scale_factor();
-                pane.set(preview_size(
+                let size = preview_size(
                     px_to_pixels(bounds.size.width, scale),
                     px_to_pixels(bounds.size.height, scale),
-                ));
+                );
+                if pane.replace(size) == size {
+                    return;
+                }
+                let _ = workspace.update(cx, |workspace, cx| {
+                    // a live render picks up the new size itself
+                    if !workspace.rendering {
+                        workspace.queue_preview(window, cx);
+                    }
+                });
             },
             |_, (), _, _| (),
         )
@@ -129,11 +200,10 @@ impl Workspace {
         .size_full()
     }
 
-    pub(super) fn close_preview(&mut self, cx: &mut Context<'_, Self>) {
+    pub(super) fn close_preview(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
         self.panel.visible = false;
-        self.preview_task = None;
-        self.frame_rate = None;
-        cx.notify();
+        // restart rather than drop: hiding stops frames, not checking
+        self.start_preview(Start::Immediate, window, cx);
     }
 
     pub(super) fn open_preview(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
@@ -153,7 +223,7 @@ impl Workspace {
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(BORDER)))
                 .child(icon("close", MUTED))
-                .on_click(cx.listener(|view, _, _, cx| view.close_preview(cx))),
+                .on_click(cx.listener(|view, _, window, cx| view.close_preview(window, cx))),
         );
         let content = match &self.frame {
             Some(frame) => {
@@ -167,7 +237,6 @@ impl Workspace {
                     .items_center()
                     .overflow_hidden()
                     .p_3()
-                    .child(self.measure_pane())
                     // the image box hugs the frame so the badge sits on the pixels
                     .child(
                         div()
@@ -209,7 +278,16 @@ impl Workspace {
             None => empty("Rendering preview…"),
         };
         let preview = preview
-            .child(content)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.measure_pane(cx))
+                    .child(content),
+            )
             .when(self.panel.properties, |preview| {
                 preview.child(self.node_properties(cx))
             });
@@ -231,5 +309,53 @@ impl Workspace {
                 },
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // drives the scheduler over synthetic time, returning the gaps between
+    // successive frames and the rate reported for the last of them
+    fn cadence(render: Duration, frames: usize) -> (Vec<Duration>, (f32, f32)) {
+        let mut now = Instant::now();
+        let mut deadline = now;
+        let mut published: Option<Instant> = None;
+        let mut gaps = Vec::new();
+        let mut rate = (0.0, 0.0);
+        for _ in 0..frames {
+            now += render;
+            if let Some(previous) = published.replace(now) {
+                let gap = now - previous;
+                gaps.push(gap);
+                rate = frame_rate(gap, render);
+            }
+            let (next, wait) = next_frame(deadline, now);
+            deadline = next;
+            now += wait;
+        }
+        (gaps, rate)
+    }
+
+    // waiting a fixed FRAME after each render instead would stretch every gap
+    // to render + FRAME, and these would fail
+    #[test]
+    fn a_render_inside_its_slot_holds_the_fixed_interval() {
+        let (gaps, (fps, ms)) = cadence(Duration::from_millis(20), 5);
+        assert!(gaps.iter().all(|gap| *gap == FRAME), "{gaps:?}");
+        assert!((ms - 20.0).abs() < 0.001, "render time should be reported");
+        assert!(
+            (fps - 30.3).abs() < 0.1,
+            "33 ms apart is ~30 fps, got {fps}"
+        );
+    }
+
+    #[test]
+    fn a_render_that_overruns_its_slot_sets_its_own_pace() {
+        let render = Duration::from_millis(100);
+        let (gaps, (fps, _)) = cadence(render, 5);
+        assert!(gaps.iter().all(|gap| *gap == render), "{gaps:?}");
+        assert!((fps - 10.0).abs() < 0.01, "got {fps}");
     }
 }

@@ -102,6 +102,8 @@ pub(super) enum FileAction {
     New,
     Open,
     Save,
+    /// A bundled graph, replacing the project as Open does.
+    Preset(&'static str),
 }
 
 enum FileChange {
@@ -124,6 +126,9 @@ async fn run_file_action(
     }
     match action {
         FileAction::New => Ok(Some(FileChange::Replace(Project::new(), None))),
+        FileAction::Preset(source) => Project::parse(source)
+            .map(|project| Some(FileChange::Replace(project, None)))
+            .map_err(|error| format!("Could not load the preset: {error}")),
         FileAction::Open => {
             let chooser = cx
                 .update(|_, cx| {

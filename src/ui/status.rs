@@ -50,7 +50,6 @@ impl Workspace {
             .bg(rgb(CHROME))
             .border_t_1()
             .border_color(rgb(BORDER))
-            // metrics line up column-wise as they tick
             .font_family(MONO_FONT)
             .text_size(px(SMALL_SIZE))
             .text_color(rgb(MUTED))
@@ -93,13 +92,16 @@ impl Workspace {
             )
             .child(dot())
             .child(div().truncate().min_w_0().child(gpu))
-            .child(dot())
-            .child(format!(
-                "{}×{} · {} KB readback",
-                self.preview_size.0,
-                self.preview_size.1,
-                self.readback_bytes / 1024
-            ))
+            // nothing has been read back yet, so there is no size to report
+            .children((self.readback_bytes > 0).then(dot))
+            .children((self.readback_bytes > 0).then(|| {
+                format!(
+                    "{}×{} · {} KB readback",
+                    self.preview_size.0,
+                    self.preview_size.1,
+                    self.readback_bytes / 1024
+                )
+            }))
     }
 }
 

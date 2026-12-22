@@ -49,20 +49,24 @@ struct Globals {
 @group(0) @binding(0) var<uniform> globals: Globals;
 ```
 
-`time` is seconds since the app started, and `resolution` is the preview size in pixels. Group 0, binding 1 is reserved for the per-shader params a Uniform node will fill, so leave it alone for now.
+`time` is seconds since the preview clock started, and `resolution` is the preview size in pixels. **Run** restarts that clock, so an animation replays from `time = 0`. Group 0, binding 1 is reserved for the per-shader params a Uniform node will fill, so leave it alone for now.
 
 ## Controls
 
 | Action | Input |
 | --- | --- |
-| Edit a shader | Click its card in the Node Graph |
-| Add a shader | **Add Fragment Shader** |
-| Choose what the preview shows | **Connect** on the card, or drag the card onto Output |
-| Clear the preview | **Disconnect** |
-| Delete a shader | **Remove** |
-| New, open, save | **New**, **Open…**, **Save** in the toolbar |
+| Edit a shader | Click its card on the Graph Canvas |
+| Move a card | Drag its header |
+| Add a shader | **Add Node**, or **Edit → Add Fragment Shader** |
+| Choose what the preview shows | Click the shader's output port, the **Target** dropdown, or **Graph → Connect Selected to Output** |
+| Clear the preview | Click the Output node's input port, or **Graph → Disconnect Output** |
+| Delete a shader | The **×** on its card, or **Edit → Remove Selected Shader** |
+| Zoom the canvas | The −/+ controls, bottom right |
+| Restart the animation | **Run** |
+| Show or hide the preview | **Preview**, or the **×** on the pane |
+| New, open, save, quit | **File** in the toolbar |
 
-Keyboard shortcuts are not wired up yet.
+⌘Q quits; no other keyboard shortcuts are wired up yet.
 
 ## Roadmap
 

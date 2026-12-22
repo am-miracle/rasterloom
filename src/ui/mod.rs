@@ -33,10 +33,10 @@ const TEXT: u32 = 0xe2_e8f0;
 const MUTED: u32 = 0x64_748b;
 const ACCENT: u32 = 0x38_bdf8;
 const OK: u32 = 0x22_c55e;
-// the palette names no failure colour, so this is the matching red of its family
+// the palette names no failure colour; this is its family's red
 const ERROR: u32 = 0xf8_7171;
 
-// node headers carry their own tint and edge so a card's kind reads at a glance
+// each node kind gets its own header tint and edge
 const SHADER_TINT: u32 = 0x5c_3419;
 const SHADER_EDGE: u32 = 0xd9_7706;
 const OUTPUT_TINT: u32 = 0x2e_2249;

@@ -32,8 +32,7 @@ pub(super) const GLOBALS_BYTES: usize = 16;
 )]
 pub(super) const GLOBALS_SIZE: u64 = GLOBALS_BYTES as u64;
 
-// an animated shader asks for the same pipeline 30 times a second, so hold on
-// to compiled ones until the draft changes
+// an animated shader asks for the same pipeline 30 times a second
 const CACHE_LIMIT: usize = 32;
 
 #[derive(Clone)]
@@ -157,8 +156,7 @@ impl Compiler {
     }
 }
 
-// wgpu has already accepted this source, so a parse failure means the two
-// disagree rather than that the user wrote something broken
+// wgpu already accepted this source, so a parse failure is our bug
 fn binds_globals(source: &str) -> bool {
     wgpu::naga::front::wgsl::parse_str(source).is_ok_and(|module| {
         module.global_variables.iter().any(|(_, variable)| {

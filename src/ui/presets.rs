@@ -2,9 +2,7 @@
 
 use gpui::{Context, Window};
 
-use crate::graph::Project;
-
-use super::Workspace;
+use super::{Workspace, files::FileAction};
 
 pub(super) const PRESETS: &[(&str, &str)] = &[(
     "Animated Plasma",
@@ -14,29 +12,11 @@ pub(super) const PRESETS: &[(&str, &str)] = &[(
 impl Workspace {
     pub(super) fn load_preset(
         &mut self,
-        source: &str,
+        source: &'static str,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.file_busy {
-            return;
-        }
-        match Project::parse(source) {
-            Ok(project) => {
-                self.clear_preview(window, cx);
-                self.saved_project = project.clone();
-                self.project = project;
-                self.path = None;
-                self.file_error = None;
-                let shader = self
-                    .project
-                    .output()
-                    .or_else(|| self.project.shaders().next());
-                self.select_shader(shader, window, cx);
-                self.queue_preview(window, cx);
-            }
-            Err(error) => self.file_error = Some(format!("Could not load the preset: {error}")),
-        }
-        cx.notify();
+        // the same guarded replacement as Open
+        self.file_action(FileAction::Preset(source), window, cx);
     }
 }

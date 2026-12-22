@@ -58,7 +58,7 @@ pub(super) fn paint_wire(
     const SPACING: f32 = 0.4;
 
     let thickness = (1.8 * zoom).max(1.2);
-    // horizontal tangents at both ends, so the wire leaves and meets each dot flat
+    // horizontal tangents, so the wire meets each dot flat
     let reach = ((end.x - start.x).abs() * 0.6).clamp(REACH_RANGE[0], REACH_RANGE[1]) * zoom;
     let curve = [
         start,
@@ -67,7 +67,7 @@ pub(super) fn paint_wire(
         end,
     ];
 
-    // the control polygon bounds the arc, so sampling against it never leaves gaps
+    // the control polygon bounds the arc, so stamps never gap
     let span: f32 = curve
         .windows(2)
         .map(|leg| (leg[1].x - leg[0].x).hypot(leg[1].y - leg[0].y))

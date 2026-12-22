@@ -5,11 +5,11 @@ mod graph;
 mod state;
 mod ui;
 
-use std::borrow::Cow;
+use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 use gpui::{
-    App, AppContext, Application, AssetSource, Bounds, KeyBinding, Menu, MenuItem, Result,
-    SharedString, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext, Application, AssetSource, Bounds, KeyBinding, Menu, MenuItem,
+    Result, SharedString, TitlebarOptions, WeakEntity, WindowBounds, WindowOptions, px, size,
 };
 use gpui_component::{Root, Theme, ThemeMode};
 
@@ -43,12 +43,15 @@ const ICONS: &[(&str, &[u8])] = icons![
     "warning.svg",
 ];
 
-/// Quits Rasterloom, from the application menu, the File menu or ⌘Q.
+/// The window and workspace Quit consults before quitting.
+type OpenWorkspace = Rc<RefCell<Option<(AnyWindowHandle, WeakEntity<Workspace>)>>>;
+
+/// Quits Rasterloom.
 #[derive(Clone, Debug, Default, PartialEq, Eq, gpui::Action)]
 #[action(namespace = rasterloom)]
 pub(crate) struct Quit;
 
-// bundled so Rasterloom reads the same whatever fonts a machine happens to have
+// bundled so the UI reads the same on every machine
 const FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/Inter-Regular.ttf"),
     include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
@@ -86,16 +89,37 @@ fn main() {
             .text_system()
             .add_fonts(FONTS.iter().map(|font| Cow::Borrowed(*font)).collect())
         {
-            // the OS fallback still renders, so a missing face is not fatal
             eprintln!("Rasterloom could not load its bundled fonts: {error}");
         }
-        cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+        // filled in below, so Quit can ask about unsaved work first
+        let open: OpenWorkspace = Rc::default();
+        let quitting = Rc::clone(&open);
+        cx.on_action(move |_: &Quit, cx: &mut App| {
+            let Some((window, workspace)) = quitting.borrow().clone() else {
+                cx.quit();
+                return;
+            };
+            // gpui holds the window while dispatching, so wait it out
+            cx.defer(move |cx| {
+                let close = window
+                    .update(cx, |_, window, cx| {
+                        workspace
+                            .update(cx, |workspace, cx| workspace.can_close(window, cx))
+                            .unwrap_or(true)
+                    })
+                    // no window, no draft to protect
+                    .unwrap_or(true);
+                if close {
+                    cx.quit();
+                }
+            });
+        });
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.set_menus(vec![Menu {
             name: "Rasterloom".into(),
             items: vec![MenuItem::action("Quit Rasterloom", Quit)],
         }]);
-        // gpui keeps running without windows, so the last one closing ends the app
+        // gpui keeps running without windows
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -113,17 +137,24 @@ fn main() {
             ..Default::default()
         };
 
-        cx.open_window(options, |window, cx| {
-            let workspace = cx.new(|cx| Workspace::new(window, cx));
-            let on_close = workspace.downgrade();
-            window.on_window_should_close(cx, move |window, cx| {
-                on_close
-                    .update(cx, |workspace, cx| workspace.can_close(window, cx))
-                    .unwrap_or(true)
-            });
-            cx.new(|cx| Root::new(workspace, window, cx))
-        })
-        .expect("failed to open the Rasterloom window");
+        let opened: Rc<RefCell<Option<WeakEntity<Workspace>>>> = Rc::default();
+        let captured = Rc::clone(&opened);
+        let handle = cx
+            .open_window(options, |window, cx| {
+                let workspace = cx.new(|cx| Workspace::new(window, cx));
+                let on_close = workspace.downgrade();
+                captured.replace(Some(workspace.downgrade()));
+                window.on_window_should_close(cx, move |window, cx| {
+                    on_close
+                        .update(cx, |workspace, cx| workspace.can_close(window, cx))
+                        .unwrap_or(true)
+                });
+                cx.new(|cx| Root::new(workspace, window, cx))
+            })
+            .expect("failed to open the Rasterloom window");
+        if let Some(workspace) = opened.take() {
+            open.replace(Some((handle.into(), workspace)));
+        }
         cx.activate(true);
     });
 }

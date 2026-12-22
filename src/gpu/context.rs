@@ -1,6 +1,6 @@
 //! initializes the gpu device, queue, and shader compiler
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use wgpu::{
     Buffer, BufferDescriptor, BufferUsages, Device, DeviceDescriptor, Extent3d, Instance, Queue,
@@ -24,20 +24,49 @@ pub(super) struct Targets {
     pub(super) buffer: Buffer,
 }
 
+/// Exclusive use of the pooled targets for one render.
+///
+/// Holds the lock throughout, because wgpu rejects work against a buffer that
+/// is still mapped. On drop the targets return to the pool unless discarded.
+pub(super) struct Lease<'gpu> {
+    slot: MutexGuard<'gpu, Option<(Extent3d, Targets)>>,
+    size: Extent3d,
+    targets: Option<Targets>,
+}
+
+impl Lease<'_> {
+    pub(super) fn targets(&self) -> &Targets {
+        self.targets
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("a lease holds its targets until it is dropped"))
+    }
+
+    pub(super) fn discard(&mut self) {
+        self.targets = None;
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if let Some(targets) = self.targets.take() {
+            *self.slot = Some((self.size, targets));
+        }
+    }
+}
+
 impl Gpu {
     // reallocating these every frame costs more than the draw does
-    pub(super) fn targets(&self, size: Extent3d, readback: u64) -> Targets {
-        if let Ok(mut pooled) = self.pooled.lock() {
-            if let Some((pooled_size, targets)) = pooled.as_ref()
-                && *pooled_size == size
-            {
-                return targets.clone();
-            }
-            let targets = self.allocate(size, readback);
-            *pooled = Some((size, targets.clone()));
-            return targets;
+    pub(super) fn lease(&self, size: Extent3d, readback: u64) -> Lease<'_> {
+        let mut slot = self.pooled.lock().unwrap_or_else(PoisonError::into_inner);
+        let targets = match slot.take() {
+            Some((pooled_size, targets)) if pooled_size == size => targets,
+            _ => self.allocate(size, readback),
+        };
+        Lease {
+            slot,
+            size,
+            targets: Some(targets),
         }
-        self.allocate(size, readback)
     }
 
     fn allocate(&self, size: Extent3d, readback: u64) -> Targets {

@@ -11,8 +11,7 @@ use crate::{
     ui::{Menu, Node},
 };
 
-/// The Live Preview pane's own toggles, kept together so the workspace
-/// does not accumulate loose flags.
+/// The Live Preview pane's own toggles.
 #[derive(Default)]
 pub(crate) struct PreviewPanel {
     pub(crate) visible: bool,
@@ -44,6 +43,7 @@ pub(crate) struct Workspace {
     pub(crate) clock: Instant,
     pub(crate) frame: Option<Arc<RenderImage>>,
     pub(crate) frame_rate: Option<(f32, f32)>,
+    pub(crate) rendering: bool,
     pub(crate) preview_pane: Rc<Cell<(u32, u32)>>,
     pub(crate) preview_size: (u32, u32),
     pub(crate) readback_bytes: u32,

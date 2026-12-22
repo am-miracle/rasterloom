@@ -51,7 +51,7 @@ impl Workspace {
                 cx.notify();
             }
             Action::RemoveShader(None) => cx.notify(),
-            // an unsaved graph prompts first and quits from that answer instead
+            // an unsaved graph prompts first
             Action::Quit => {
                 if self.can_close(window, cx) {
                     cx.quit();
@@ -100,8 +100,7 @@ impl Workspace {
                                 .cursor_pointer()
                                 .hover(|style| style.bg(rgb(BORDER)))
                                 .child(label)
-                                // mouse down, so the dismissal below cannot
-                                // retire this item before a click lands on it
+                                // mouse down, so dismissal cannot beat the click
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |view, _, window, cx| {
@@ -154,7 +153,7 @@ impl Workspace {
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.menu = None;
                         if view.panel.visible {
-                            view.close_preview(cx);
+                            view.close_preview(window, cx);
                         } else {
                             view.open_preview(window, cx);
                         }

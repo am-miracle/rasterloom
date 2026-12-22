@@ -15,8 +15,7 @@ use super::{
 };
 
 pub(super) const NODE_WIDTH: f32 = 172.0;
-// a fixed header keeps every card's port row at the same offset, which is what
-// lets the wire anchor be computed instead of measured
+// a fixed header keeps every port row at the same offset
 const HEADER_HEIGHT: f32 = 46.0;
 const BODY_PAD: f32 = 8.0;
 const ROW_HEIGHT: f32 = 18.0;
@@ -31,14 +30,14 @@ pub(crate) enum Node {
     Output,
 }
 
-/// Whether a port is part of the connected chain, which decides its tint.
+/// Whether a port is part of the connected chain.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Port {
     Live,
     Idle,
 }
 
-// the dot's top-left within its card, which `port_anchor` has to agree with
+// must agree with `port_anchor`
 fn dot_offset(node: Node, zoom: f32) -> Point<f32> {
     let left = match node {
         Node::Shader(_) => NODE_WIDTH - DOT / 2.0,
@@ -61,8 +60,7 @@ fn port_dot(node: Node, zoom: f32, port: Port) -> Div {
         .bg(rgb(if live { ACCENT } else { PANEL }))
 }
 
-/// Where a wire meets this node, in canvas space: the exact centre of the dot
-/// painted by `port_dot`, so the two can never drift apart.
+/// Where a wire meets this node: the centre of the dot `port_dot` paints.
 pub(super) fn port_anchor(node: Node, at: Position, zoom: f32) -> Point<f32> {
     let x = match node {
         Node::Shader(_) => at[0] + NODE_WIDTH,
@@ -449,8 +447,7 @@ impl Workspace {
 mod tests {
     use super::*;
 
-    // the wire used to be aimed with its own constants, which drifted from the
-    // dot whenever a card's layout changed
+    // the wire used to be aimed with its own constants, and drifted
     #[test]
     fn a_wire_anchors_on_the_centre_of_the_painted_dot() {
         let at: Position = [120.0, 64.0];

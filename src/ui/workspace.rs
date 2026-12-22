@@ -28,6 +28,7 @@ impl Workspace {
             clock: Instant::now(),
             frame: None,
             frame_rate: None,
+            rendering: false,
             preview_pane: Rc::new(Cell::new(DEFAULT_SIZE)),
             preview_size: DEFAULT_SIZE,
             readback_bytes: 0,

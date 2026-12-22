@@ -63,6 +63,18 @@ impl PreviewRenderer {
         Ok(preview)
     }
 
+    /// Compile without drawing, so a hidden preview still reports errors.
+    pub(crate) fn validate(&self, source: &str) -> Result<(), String> {
+        let gpu = self
+            .gpu
+            .get_or_init(Gpu::new)
+            .as_ref()
+            .map_err(Clone::clone)?;
+        gpu.compiler
+            .compile(&gpu.device, source, FORMAT)
+            .map(|_| ())
+    }
+
     pub(crate) fn adapter(&self) -> Option<&str> {
         match self.gpu.get()? {
             Ok(gpu) => Some(&gpu.adapter),
@@ -95,6 +107,40 @@ fn tighten(padded: &[u8], row_bytes: u32, padded_row: u32, height: u32) -> Vec<u
         tight.extend_from_slice(&padded[start..start + row]);
     }
     tight
+}
+
+fn read_back(
+    device: &wgpu::Device,
+    buffer: &wgpu::Buffer,
+    submission: wgpu::SubmissionIndex,
+    row_bytes: u32,
+    padded_row: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    let slice = buffer.slice(..);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    slice.map_async(MapMode::Read, move |result| {
+        let _ = sender.send(result);
+    });
+    device
+        .poll(PollType::Wait {
+            submission_index: Some(submission),
+            timeout: Some(Duration::from_secs(5)),
+        })
+        .map_err(|error| error.to_string())?;
+    receiver
+        .try_recv()
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+
+    // gpui reads these bytes in bgra order
+    let bytes = slice
+        .get_mapped_range()
+        .map_err(|error| error.to_string())?;
+    let tight = tighten(&bytes, row_bytes, padded_row, height);
+    drop(bytes);
+    buffer.unmap();
+    Ok(tight)
 }
 
 fn render(
@@ -132,7 +178,8 @@ fn render(
         depth_or_array_layers: 1,
     };
     // the same pane size comes back every frame, so keep the pair around
-    let Targets { texture, buffer } = gpu.targets(size, u64::from(readback_bytes));
+    let mut lease = gpu.lease(size, u64::from(readback_bytes));
+    let Targets { texture, buffer } = lease.targets().clone();
     let view = texture.create_view(&TextureViewDescriptor::default());
     let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
     {
@@ -168,29 +215,15 @@ fn render(
         .queue
         .submit([encoder.finish()])
         .ok_or("GPU rejected the preview commands")?;
-    let slice = buffer.slice(..);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    device
-        .poll(PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(Duration::from_secs(5)),
-        })
-        .map_err(|error| error.to_string())?;
-    receiver
-        .try_recv()
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
 
-    // gpui reads these bytes in bgra order
-    let bytes = slice
-        .get_mapped_range()
-        .map_err(|error| error.to_string())?;
-    let tight = tighten(&bytes, row_bytes, padded_row, height);
-    drop(bytes);
-    buffer.unmap();
+    // a failure can leave the buffer mapped, so drop it rather than unmap
+    let tight = match read_back(device, &buffer, submission, row_bytes, padded_row, height) {
+        Ok(tight) => tight,
+        Err(error) => {
+            lease.discard();
+            return Err(error);
+        }
+    };
     let pixels = RgbaImage::from_raw(width, height, tight)
         .ok_or("GPU returned a preview with an unexpected size")?;
     Ok(Preview {
@@ -204,6 +237,8 @@ fn render(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::graph::Project;
 
@@ -231,6 +266,38 @@ mod tests {
 
         assert!(renderer.render("@fragment fn", 0.0, DEFAULT_SIZE).is_err());
         assert!(renderer.render(source, 0.0, DEFAULT_SIZE).is_ok());
+    }
+
+    // overlapping renders used to share one pooled buffer
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn overlapping_renders_do_not_share_a_readback_buffer() {
+        let project = Project::new();
+        let source = project
+            .source(project.output().unwrap())
+            .unwrap()
+            .to_owned();
+        let renderer = Arc::new(PreviewRenderer::default());
+        let threads: Vec<_> = (0_u8..4)
+            .map(|_| {
+                let renderer = Arc::clone(&renderer);
+                let source = source.clone();
+                std::thread::spawn(move || {
+                    (0_u8..3)
+                        .map(|frame| {
+                            renderer
+                                .render(&source, f32::from(frame), DEFAULT_SIZE)
+                                .map(|preview| preview.size)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for thread in threads {
+            for outcome in thread.join().expect("render thread panicked") {
+                assert_eq!(outcome.as_ref().ok(), Some(&DEFAULT_SIZE), "{outcome:?}");
+            }
+        }
     }
 
     #[test]
