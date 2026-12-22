@@ -2,16 +2,21 @@
 
 use gpui::{Context, Div, div, prelude::*, rgb};
 
-use crate::gpu::{PREVIEW_SIZE, READBACK_BYTES};
-
 use super::{BORDER, ERROR, MUTED, OK, PANEL, Workspace};
+
+// the checkout this graph is being edited in, read once at startup
+pub(super) fn checkout_branch() -> Option<String> {
+    let head = std::fs::read_to_string(".git/HEAD").ok()?;
+    let name = head.trim().strip_prefix("ref: refs/heads/")?;
+    Some(name.to_owned())
+}
 
 impl Workspace {
     pub(super) fn status_bar(&self, _: &mut Context<'_, Self>) -> Div {
         let (health, health_color, glyph) = match (&self.diagnostic, self.project.output()) {
-            (Some(_), _) => ("WGSL error", ERROR, "triangle-alert"),
-            (None, Some(_)) => ("WGSL OK", OK, "circle-check"),
-            (None, None) => ("No output", MUTED, "circle-check"),
+            (Some(_), _) => ("WGSL error", ERROR, "warning"),
+            (None, Some(_)) => ("WGSL OK", OK, "check"),
+            (None, None) => ("No output", MUTED, "check"),
         };
         let timing = match self.frame_rate {
             Some((fps, ms)) => format!("{fps:.0} FPS · {ms:.1} ms"),
@@ -56,7 +61,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(super::icon("branch", MUTED))
+                    .child(super::icon("git_branch", MUTED))
                     .child(self.branch.clone().unwrap_or_else(|| "detached".into())),
             )
             .child(dot())
@@ -65,7 +70,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(super::icon("workflow", MUTED))
+                    .child(super::icon("git_graph", MUTED))
                     .child(format!(
                         "Graph · {} node{}",
                         nodes,
@@ -89,9 +94,9 @@ impl Workspace {
             .child(dot())
             .child(format!(
                 "{}×{} · {} KB readback",
-                PREVIEW_SIZE.0,
-                PREVIEW_SIZE.1,
-                READBACK_BYTES / 1024
+                self.preview_size.0,
+                self.preview_size.1,
+                self.readback_bytes / 1024
             ))
     }
 }

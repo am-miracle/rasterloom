@@ -2,5 +2,6 @@
 
 mod io;
 mod model;
+mod topo;
 
 pub(crate) use model::{Position, Project, ShaderId};

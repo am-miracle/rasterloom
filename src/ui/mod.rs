@@ -2,9 +2,14 @@
 
 mod canvas;
 mod editor;
+mod files;
 mod inspector;
+mod presets;
+mod properties;
 mod status;
+mod toolbar;
 mod viewport;
+mod wires;
 mod workspace;
 
 use gpui::{Div, ElementId, IntoElement, div, prelude::*, px, rgb, svg};
@@ -12,7 +17,7 @@ use gpui::{Div, ElementId, IntoElement, div, prelude::*, px, rgb, svg};
 use crate::{graph::ShaderId, state::Workspace};
 
 pub(crate) use canvas::Node;
-pub(crate) use workspace::Menu;
+pub(crate) use toolbar::Menu;
 
 const BACKGROUND: u32 = 0x0d_1117;
 const PANEL: u32 = 0x16_1b22;
@@ -44,6 +49,14 @@ impl Workspace {
             Control::Active
         }
     }
+
+    fn runnable(&self) -> Control {
+        if self.file_busy || self.project.output().is_none() {
+            Control::Disabled
+        } else {
+            Control::Active
+        }
+    }
 }
 
 fn shader_name(id: ShaderId) -> String {
@@ -58,7 +71,7 @@ fn icon(name: &'static str, color: u32) -> impl IntoElement {
         .text_color(rgb(color))
 }
 
-fn pane(title: &'static str, glyph: &'static str) -> Div {
+fn pane(title: &'static str, glyph: &'static str, trailing: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_col()
@@ -78,8 +91,12 @@ fn pane(title: &'static str, glyph: &'static str) -> Div {
                 .text_xs()
                 .child(icon(glyph, MUTED))
                 .child(div().flex_1().child(title))
-                .child(icon("ellipsis", BORDER)),
+                .child(trailing),
         )
+}
+
+fn pane_menu() -> impl IntoElement {
+    icon("ellipsis", BORDER)
 }
 
 fn empty(message: &'static str) -> Div {

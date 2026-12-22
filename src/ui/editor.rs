@@ -45,13 +45,13 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn editor(&self, cx: &mut Context<'_, Self>) -> Div {
-        let editor = pane("WGSL Editor", "code");
+    pub(super) fn editor(&self) -> Div {
+        let editor = pane("WGSL Editor", "code", super::pane_menu());
         let Some(active) = &self.editor else {
             return editor.child(empty("Select a fragment shader"));
         };
         editor
-            .child(self.inspector(active.shader, cx))
+            .child(super::inspector::active_node(active.shader))
             .child(
                 div().flex_1().min_h_0().overflow_hidden().px_2().child(
                     Input::new(&active.input)

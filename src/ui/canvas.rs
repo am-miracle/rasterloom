@@ -1,23 +1,21 @@
-//! draws the node graph: a dotted canvas of draggable cards wired to output
+//! the node graph: draggable cards, their ports and the zoom controls
 
 use std::{rc::Rc, sync::Arc};
 
 use gpui::{
-    Background, Bounds, Context, Div, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    Window, canvas, div, point, prelude::*, px, rgb, size,
+    Bounds, Context, Div, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window, canvas,
+    div, point, prelude::*, px, rgb,
 };
 
 use crate::graph::{Position, ShaderId};
 
 use super::{ACCENT, BORDER, MUTED, PANEL, TEXT, Workspace, button, icon, pane, shader_name};
 
-const NODE_WIDTH: f32 = 172.0;
+pub(super) const NODE_WIDTH: f32 = 172.0;
 // the port dot sits on the card edge, centred on its label row
-const PORT_ROW: f32 = 61.0;
-const GRID_STEP: f32 = 22.0;
+pub(super) const PORT_ROW: f32 = 61.0;
 const ZOOM_RANGE: [f32; 2] = [0.5, 2.0];
 const ZOOM_STEP: f32 = 0.2;
-const DOT: f32 = 2.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Node {
@@ -308,9 +306,9 @@ impl Workspace {
             .bg(rgb(PANEL))
             .px_1()
             .py_1()
-            .child(step("zoom-out", "minus", self.zoom - ZOOM_STEP))
-            .child(step("zoom-reset", "center", 1.0))
-            .child(step("zoom-in", "plus-zoom", self.zoom + ZOOM_STEP))
+            .child(step("zoom-out", "dash", self.zoom - ZOOM_STEP))
+            .child(step("zoom-reset", "crosshair", 1.0))
+            .child(step("zoom-in", "plus", self.zoom + ZOOM_STEP))
             .child(
                 div()
                     .px_1()
@@ -336,7 +334,7 @@ impl Workspace {
         let shaders: Vec<_> = self.project.shaders().collect();
         let zoom = self.zoom;
 
-        pane("Graph Canvas", "workflow").child(
+        pane("Graph Canvas", "git_graph", super::pane_menu()).child(
             div()
                 .relative()
                 .flex_1()
@@ -360,9 +358,9 @@ impl Workspace {
                             bounds
                         },
                         move |_, bounds: Bounds<Pixels>, window, _| {
-                            paint_grid(bounds, zoom, window);
+                            super::wires::paint_grid(bounds, zoom, window);
                             for (from, to) in &wires {
-                                paint_wire(bounds.origin, *from, *to, zoom, window);
+                                super::wires::paint_wire(bounds.origin, *from, *to, zoom, window);
                             }
                         },
                     )
@@ -384,57 +382,5 @@ impl Workspace {
                 )
                 .child(self.zoom_controls(cx)),
         )
-    }
-}
-
-fn paint_grid(bounds: Bounds<Pixels>, zoom: f32, window: &mut Window) {
-    let dot: Background = rgb(0x22_2b36).into();
-    let step = GRID_STEP * zoom;
-    let mut y = step;
-    while y < f32::from(bounds.size.height) {
-        let mut x = step;
-        while x < f32::from(bounds.size.width) {
-            window.paint_quad(gpui::fill(
-                Bounds::new(bounds.origin + point(px(x), px(y)), size(px(DOT), px(DOT))),
-                dot,
-            ));
-            x += step;
-        }
-        y += step;
-    }
-}
-
-// paths fill rather than stroke, so the wire is stamped along the curve instead
-fn paint_wire(origin: Point<Pixels>, from: Position, to: Position, zoom: f32, window: &mut Window) {
-    const STEPS: u16 = 160;
-    const THICKNESS: f32 = 1.6;
-
-    let start = point(
-        (from[0] + NODE_WIDTH) * zoom + 8.0,
-        from[1] * zoom + PORT_ROW * zoom,
-    );
-    let end = point(to[0] * zoom - 8.0, to[1] * zoom + PORT_ROW * zoom);
-    let reach = ((end.x - start.x).abs() * 0.5).max(48.0);
-    let control = [point(start.x + reach, start.y), point(end.x - reach, end.y)];
-    let ink: Background = rgb(ACCENT).into();
-
-    for step in 0..=STEPS {
-        let t = f32::from(step) / f32::from(STEPS);
-        let inverse = 1.0 - t;
-        let x = inverse.powi(3) * start.x
-            + 3.0 * inverse.powi(2) * t * control[0].x
-            + 3.0 * inverse * t * t * control[1].x
-            + t.powi(3) * end.x;
-        let y = inverse.powi(3) * start.y
-            + 3.0 * inverse.powi(2) * t * control[0].y
-            + 3.0 * inverse * t * t * control[1].y
-            + t.powi(3) * end.y;
-        window.paint_quad(gpui::fill(
-            Bounds::new(
-                origin + point(px(x - THICKNESS / 2.0), px(y - THICKNESS / 2.0)),
-                size(px(THICKNESS), px(THICKNESS)),
-            ),
-            ink,
-        ));
     }
 }

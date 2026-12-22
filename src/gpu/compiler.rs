@@ -1,5 +1,7 @@
 //! compiles wgsl fragments with the built-in full-screen vertex stage
 
+use std::{collections::HashMap, sync::Mutex};
+
 use wgpu::{
     BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingType, BlendState,
     BufferBindingType, BufferSize, ColorTargetState, ColorWrites, Device, ErrorFilter,
@@ -30,6 +32,11 @@ pub(super) const GLOBALS_BYTES: usize = 16;
 )]
 pub(super) const GLOBALS_SIZE: u64 = GLOBALS_BYTES as u64;
 
+// an animated shader asks for the same pipeline 30 times a second, so hold on
+// to compiled ones until the draft changes
+const CACHE_LIMIT: usize = 32;
+
+#[derive(Clone)]
 pub(super) struct Shader {
     pub(super) pipeline: RenderPipeline,
     // a shader that binds Globals gets an advancing clock, see ADR 0006
@@ -40,6 +47,7 @@ pub(super) struct Compiler {
     vertex: ShaderModule,
     globals: BindGroupLayout,
     layout: PipelineLayout,
+    compiled: Mutex<HashMap<String, Shader>>,
 }
 
 impl Compiler {
@@ -70,6 +78,7 @@ impl Compiler {
             vertex,
             globals,
             layout,
+            compiled: Mutex::default(),
         }
     }
 
@@ -83,6 +92,15 @@ impl Compiler {
         source: &str,
         format: TextureFormat,
     ) -> Result<Shader, String> {
+        if let Some(shader) = self
+            .compiled
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(source).cloned())
+        {
+            return Ok(shader);
+        }
+
         // catch shader errors so the editor can show them
         let shader_scope = device.push_error_scope(ErrorFilter::Validation);
         let fragment = device.create_shader_module(ShaderModuleDescriptor {
@@ -123,10 +141,19 @@ impl Compiler {
             return Err(error.to_string());
         }
 
-        Ok(Shader {
+        let shader = Shader {
             pipeline,
             animated: binds_globals(source),
-        })
+        };
+        if let Ok(mut cache) = self.compiled.lock() {
+            // drafts accumulate a pipeline per keystroke; start over rather than
+            // track which of them the user is still editing
+            if cache.len() >= CACHE_LIMIT {
+                cache.clear();
+            }
+            cache.insert(source.to_owned(), shader.clone());
+        }
+        Ok(shader)
     }
 }
 

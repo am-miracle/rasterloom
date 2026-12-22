@@ -21,28 +21,26 @@ macro_rules! icons {
     };
 }
 
-// gpui-component looks its icons up by this path, so ship our own set
+// Zed's icon set (Lucide, ISC — see assets/icons/LICENSES), tuned for gpui's svg element
 const ICONS: &[(&str, &[u8])] = icons![
-    "branch.svg",
-    "center.svg",
-    "chevron-down.svg",
-    "circle-check.svg",
+    "blocks.svg",
+    "check.svg",
+    "chevron_down.svg",
     "close.svg",
     "code.svg",
+    "crosshair.svg",
+    "dash.svg",
+    "download.svg",
     "ellipsis.svg",
     "eye.svg",
     "file.svg",
-    "folder-open.svg",
-    "grip.svg",
-    "minus.svg",
-    "palette.svg",
+    "file_code.svg",
+    "git_branch.svg",
+    "git_graph.svg",
     "pencil.svg",
-    "play.svg",
-    "plus-zoom.svg",
+    "play_outlined.svg",
     "plus.svg",
-    "save.svg",
-    "triangle-alert.svg",
-    "workflow.svg",
+    "warning.svg",
 ];
 
 struct Icons;
