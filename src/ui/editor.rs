@@ -3,7 +3,10 @@
 use gpui::{Context, Div, Window, div, prelude::*, px, rgb};
 use gpui_component::input::{Input, InputEvent, InputState};
 
-use crate::{graph::ShaderId, state::Editor};
+use crate::{
+    graph::{NodeId, ShaderId},
+    state::Editor,
+};
 
 use super::{CODE_LINE_HEIGHT, CODE_SIZE, ERROR, MONO_FONT, PANEL, Workspace, empty, pane};
 
@@ -25,7 +28,8 @@ impl Workspace {
                 &input,
                 window,
                 move |workspace, input, event, window, cx| {
-                    if matches!(event, InputEvent::Change) {
+                    // a file dialog is holding a copy of the project to replace this one
+                    if matches!(event, InputEvent::Change) && !workspace.file_busy {
                         let source = input.read(cx).value().to_string();
                         if workspace.project.set_source(shader, source) {
                             if workspace.project.output() == Some(shader) {
@@ -42,7 +46,12 @@ impl Workspace {
                 _subscription: subscription,
             })
         });
-        cx.notify();
+        if let Some(shader) = shader {
+            self.select_node(NodeId::Shader(shader), window, cx);
+        } else {
+            self.selection = None;
+        }
+        self.rebuild_controls(window, cx);
     }
 
     pub(super) fn editor(&self) -> Div {

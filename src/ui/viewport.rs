@@ -11,7 +11,10 @@ use gpui::{
     prelude::*, px, rgb, rgba,
 };
 
-use crate::{gpu::preview_size, state::Scale};
+use crate::{
+    gpu::{Uniforms, preview_size},
+    state::Scale,
+};
 
 use super::{BORDER, ERROR, MONO_FONT, MUTED, PANEL, SMALL_SIZE, Workspace, empty, icon, pane};
 
@@ -78,11 +81,13 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let connected = self
-            .project
-            .output()
-            .and_then(|id| self.project.source(id))
-            .map(ToOwned::to_owned);
+        let connected = self.project.output().and_then(|id| {
+            // the running render reads these as it reads the pane size, so a
+            // slider does not have to replace the task that would publish
+            self.preview_params
+                .replace(self.project.params_for(id).to_vec());
+            Some(self.project.source(id)?.to_owned())
+        });
         // hidden: still compile for the diagnostic, but render no frames
         if !self.panel.visible {
             self.frame_rate = None;
@@ -112,6 +117,7 @@ impl Workspace {
         let renderer = Arc::clone(&self.renderer);
         let clock = self.clock;
         let pane = Rc::clone(&self.preview_pane);
+        let live_params = Rc::clone(&self.preview_params);
         // replacing the task cancels the previous preview update
         self.preview_task = Some(cx.spawn_in(window, async move |workspace, cx| {
             if start == Start::Debounced {
@@ -122,11 +128,19 @@ impl Workspace {
             let mut published: Option<Instant> = None;
             loop {
                 let source = source.clone();
+                let params = live_params.borrow().clone();
+                let drawn = params.clone();
                 let renderer = Arc::clone(&renderer);
                 let time = clock.elapsed().as_secs_f32();
                 let size = pane.get();
                 let result = cx
-                    .background_spawn(async move { renderer.render(&source, time, size) })
+                    .background_spawn(async move {
+                        let uniforms = Uniforms {
+                            time,
+                            params: &params,
+                        };
+                        renderer.render(&source, uniforms, size)
+                    })
                     .await;
                 let animated = result.as_ref().is_ok_and(|preview| preview.animated);
                 let elapsed = result.as_ref().ok().map(|preview| preview.elapsed);
@@ -158,8 +172,9 @@ impl Workspace {
                 if shown.is_err() {
                     break;
                 }
-                // a resize mid-render still owes one frame at the new size
-                if !animated && pane.get() == size {
+                // a resize or a slider mid-render still owes one frame of what
+                // it changed to
+                if !animated && pane.get() == size && *live_params.borrow() == drawn {
                     let _ = workspace.update(cx, |workspace, _| workspace.rendering = false);
                     break;
                 }

@@ -2,9 +2,13 @@
 
 use gpui::{Context, Div, SharedString, deferred, div, prelude::*, px, rgb};
 
-use crate::{gpu::PREVIEW_FORMAT, graph::ShaderId, state::Scale};
+use crate::{
+    gpu::PREVIEW_FORMAT,
+    graph::{NodeId, ShaderId},
+    state::Scale,
+};
 
-use super::{ACCENT, BORDER, CONTROL, LABEL_SIZE, MUTED, PANEL, TEXT, Workspace, shader_name};
+use super::{ACCENT, BORDER, CONTROL, LABEL_SIZE, MUTED, PANEL, TEXT, Workspace};
 
 impl Workspace {
     // choosing a target here is the same rewire as the canvas port dots
@@ -14,7 +18,7 @@ impl Workspace {
         let mut choices: Vec<(String, Option<ShaderId>)> = self
             .project
             .shaders()
-            .map(|shader| (shader_name(shader), Some(shader)))
+            .map(|shader| (self.node_title(NodeId::Shader(shader)), Some(shader)))
             .collect();
         choices.push(("None".to_owned(), None));
 
@@ -82,10 +86,10 @@ impl Workspace {
     }
 
     pub(super) fn node_properties(&self, cx: &mut Context<'_, Self>) -> Div {
-        let target = self
-            .project
-            .output()
-            .map_or_else(|| "None".to_owned(), shader_name);
+        let target = self.project.output().map_or_else(
+            || "None".to_owned(),
+            |shader| self.node_title(NodeId::Shader(shader)),
+        );
         let chip = |label: String, active: bool| {
             div()
                 .rounded_md()

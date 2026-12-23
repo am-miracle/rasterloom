@@ -4,69 +4,141 @@ use std::{rc::Rc, sync::Arc};
 
 use gpui::{
     Bounds, Context, Div, FontWeight, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    Window, canvas, div, point, prelude::*, px, rgb,
+    SharedString, Window, canvas, deferred, div, point, prelude::*, px, rgb,
 };
 
-use crate::graph::{Position, ShaderId};
+use gpui::ClipboardItem;
+use gpui_component::{input::Input, slider::Slider};
+
+use crate::{
+    gpu::params_declaration,
+    graph::{NodeId, PARAMS_MAX, Position, ShaderId, UniformId},
+    state::Rename,
+};
 
 use super::{
-    ACCENT, BORDER, CARD, CONTROL, MUTED, OUTPUT_EDGE, OUTPUT_TINT, PANEL, SHADER_EDGE,
-    SHADER_TINT, SMALL_SIZE, TEXT, TITLE_SIZE, Workspace, button, icon, pane, shader_name,
+    ACCENT, BORDER, CARD, CONTROL, ERROR, MONO_FONT, MUTED, OUTPUT_EDGE, OUTPUT_TINT, PANEL,
+    SHADER_EDGE, SHADER_TINT, SMALL_SIZE, TEXT, TITLE_SIZE, UNIFORM_EDGE, UNIFORM_TINT, Workspace,
+    button, icon, pane, viewport::Start,
 };
 
-pub(super) const NODE_WIDTH: f32 = 172.0;
+pub(super) const NODE_WIDTH: f32 = 164.0;
 // a fixed header keeps every port row at the same offset
-const HEADER_HEIGHT: f32 = 46.0;
+const HEADER_HEIGHT: f32 = 44.0;
 const BODY_PAD: f32 = 8.0;
 const ROW_HEIGHT: f32 = 18.0;
-const PORT_CENTER: f32 = HEADER_HEIGHT + BODY_PAD + ROW_HEIGHT / 2.0;
+// the body lays its rows out in a flex column with `gap_1` between them
+const ROW_GAP: f32 = 4.0;
+// a Uniform card carries a slider under each of its param rows
+const SLIDER_HEIGHT: f32 = 16.0;
+// the Output card shows the frame beside its port, so that row is taller
+const THUMB: [f32; 2] = [58.0, 40.0];
 const DOT: f32 = 9.0;
+// room to drop a card past the furthest one already placed
+const MARGIN: f32 = 180.0;
 const ZOOM_RANGE: [f32; 2] = [0.5, 2.0];
 const ZOOM_STEP: f32 = 0.2;
 
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum Node {
-    Shader(ShaderId),
-    Output,
+/// A port on a card: which edge of it, and which body row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Port {
+    side: Side,
+    row: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    In,
+    Out,
 }
 
 /// Whether a port is part of the connected chain.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Port {
+enum Wired {
     Live,
     Idle,
 }
 
+impl Port {
+    /// An element id that no other port on the card shares: GPUI tracks a
+    /// pending click by id, and a sibling's mouse-up would clear it.
+    fn id(self, prefix: &str, node: NodeId) -> String {
+        let side = match self.side {
+            Side::In => "in",
+            Side::Out => "out",
+        };
+        format!("{prefix}-{node}-{side}-{}", self.row)
+    }
+
+    fn at(side: Side, row: usize) -> Self {
+        Self {
+            side,
+            row: u8::try_from(row).unwrap_or(0),
+        }
+    }
+}
+
+// a shader hands its image on from the first row, beside the first param it
+// reads, so the two columns line up as the card is read across
+const IMAGE_OUT: Port = Port {
+    side: Side::Out,
+    row: 0,
+};
+const IMAGE_IN: Port = Port {
+    side: Side::In,
+    row: 0,
+};
+
+/// A row count as a length, for cards that hold at most `PARAMS_MAX` of them.
+fn rows(count: usize) -> f32 {
+    f32::from(u8::try_from(count).unwrap_or(u8::MAX))
+}
+
+/// How tall a card is laid out, unscaled, so the canvas can be scrolled as far
+/// as the cards on it reach. Must agree with `row_center`.
+fn card_height(node: NodeId, count: usize) -> f32 {
+    let body = match node {
+        NodeId::Output => THUMB[1],
+        NodeId::Uniform(_) => match count {
+            // an empty card still carries the row its block leaves by
+            0 => ROW_HEIGHT,
+            count => rows(count) * (ROW_HEIGHT + SLIDER_HEIGHT + 2.0 * ROW_GAP) - ROW_GAP,
+        },
+        NodeId::Shader(_) => rows(count.max(1)) * (ROW_HEIGHT + ROW_GAP) - ROW_GAP,
+    };
+    HEADER_HEIGHT + 2.0 * BODY_PAD + body
+}
+
+fn row_center(node: NodeId, row: u8) -> f32 {
+    let row = f32::from(row);
+    HEADER_HEIGHT
+        + BODY_PAD
+        + match node {
+            NodeId::Output => THUMB[1] / 2.0,
+            NodeId::Uniform(_) => {
+                row * (ROW_HEIGHT + SLIDER_HEIGHT + 2.0 * ROW_GAP) + ROW_HEIGHT / 2.0
+            }
+            NodeId::Shader(_) => row * (ROW_HEIGHT + ROW_GAP) + ROW_HEIGHT / 2.0,
+        }
+}
+
 // must agree with `port_anchor`
-fn dot_offset(node: Node, zoom: f32) -> Point<f32> {
-    let left = match node {
-        Node::Shader(_) => NODE_WIDTH - DOT / 2.0,
-        Node::Output => -DOT / 2.0,
+fn dot_offset(node: NodeId, port: Port, zoom: f32) -> Point<f32> {
+    let left = match port.side {
+        Side::In => -DOT / 2.0,
+        Side::Out => NODE_WIDTH - DOT / 2.0,
     };
-    point(left * zoom, (PORT_CENTER - DOT / 2.0) * zoom)
+    point(left * zoom, (row_center(node, port.row) - DOT / 2.0) * zoom)
 }
 
-fn port_dot(node: Node, zoom: f32, port: Port) -> Div {
-    let live = port == Port::Live;
-    let offset = dot_offset(node, zoom);
-    div()
-        .absolute()
-        .left(px(offset.x))
-        .top(px(offset.y))
-        .size(px(DOT * zoom))
-        .rounded_full()
-        .border_1()
-        .border_color(rgb(if live { ACCENT } else { BORDER }))
-        .bg(rgb(if live { ACCENT } else { PANEL }))
-}
-
-/// Where a wire meets this node: the centre of the dot `port_dot` paints.
-pub(super) fn port_anchor(node: Node, at: Position, zoom: f32) -> Point<f32> {
-    let x = match node {
-        Node::Shader(_) => at[0] + NODE_WIDTH,
-        Node::Output => at[0],
+/// Where a wire meets a card: the centre of the dot `Workspace::port_dot`
+/// paints.
+pub(super) fn port_anchor(node: NodeId, at: Position, port: Port, zoom: f32) -> Point<f32> {
+    let x = match port.side {
+        Side::In => at[0],
+        Side::Out => at[0] + NODE_WIDTH,
     };
-    point(x * zoom, (at[1] + PORT_CENTER) * zoom)
+    point(x * zoom, (at[1] + row_center(node, port.row)) * zoom)
 }
 
 impl Workspace {
@@ -85,6 +157,26 @@ impl Workspace {
         cx.notify();
     }
 
+    pub(super) fn wire_uniform(
+        &mut self,
+        shader: ShaderId,
+        uniform: Option<UniformId>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.file_busy || self.project.attached(shader) == uniform {
+            return;
+        }
+        self.project.attach(shader, uniform);
+        self.rebuild_controls(window, cx);
+        // the params a connected shader reads have just changed, whether it is
+        // this shader or the one the uniform was taken off
+        if self.project.output().is_some() {
+            self.start_preview(Start::Immediate, window, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn add_shader(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.file_busy {
             return;
@@ -95,6 +187,17 @@ impl Workspace {
             self.file_error = Some("This graph has exhausted its shader IDs.".into());
             cx.notify();
         }
+    }
+
+    pub(super) fn add_uniform(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.file_busy {
+            return;
+        }
+        if self.project.add_uniform().is_none() {
+            self.file_error = Some("This graph has exhausted its uniform IDs.".into());
+        }
+        self.rebuild_controls(window, cx);
+        cx.notify();
     }
 
     pub(super) fn remove_shader(
@@ -110,6 +213,7 @@ impl Workspace {
             self.wire_output(None, window, cx);
         }
         self.project.remove_shader(shader);
+        self.forget_selection(NodeId::Shader(shader));
         if self
             .editor
             .as_ref()
@@ -124,34 +228,111 @@ impl Workspace {
         cx.notify();
     }
 
-    fn port_state(&self, node: Node) -> Port {
-        let live = match node {
-            Node::Shader(shader) => self.project.output() == Some(shader),
-            Node::Output => self.project.output().is_some(),
+    pub(super) fn remove_uniform(
+        &mut self,
+        uniform: UniformId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.file_busy {
+            return;
+        }
+        let fed = self.project.uniform_target(uniform);
+        self.project.remove_uniform(uniform);
+        self.forget_selection(NodeId::Uniform(uniform));
+        self.rebuild_controls(window, cx);
+        if fed.is_some() && self.project.output().is_some() {
+            self.start_preview(Start::Immediate, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Drop the field held for a node that has just gone, so the title typed
+    /// into it cannot come back on whatever node next takes its id.
+    fn forget_selection(&mut self, node: NodeId) {
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|held| held.node == node)
+        {
+            self.selection = None;
+            self.renaming = None;
+        }
+    }
+
+    /// Clicking either end of a port — its dot or its label — wires it.
+    fn wire_port(
+        &mut self,
+        node: NodeId,
+        side: Side,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match (node, side) {
+            (NodeId::Shader(shader), Side::In) => self.wire_uniform(shader, None, window, cx),
+            (NodeId::Shader(shader), Side::Out) => self.wire_output(Some(shader), window, cx),
+            // a uniform feeds the shader the editor is on
+            (NodeId::Uniform(uniform), _) => {
+                if let Some(shader) = self.selected() {
+                    self.wire_uniform(shader, Some(uniform), window, cx);
+                }
+            }
+            (NodeId::Output, _) => self.wire_output(None, window, cx),
+        }
+    }
+
+    /// Every port on a card, with the name beside it. A Uniform node shows one
+    /// per param, and the shader it feeds shows the same names coming in: the
+    /// block arrives as one connection, and this is what it carries.
+    fn ports(&self, node: NodeId) -> Vec<(Port, String)> {
+        let named = |uniform: Option<UniformId>| {
+            let names: Vec<String> = uniform
+                .map(|uniform| {
+                    self.project
+                        .params(uniform)
+                        .iter()
+                        .map(|param| param.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if names.is_empty() {
+                vec!["params".to_owned()]
+            } else {
+                names
+            }
         };
-        if live { Port::Live } else { Port::Idle }
-    }
-
-    fn node_position(&self, node: Node) -> Position {
         match node {
-            Node::Shader(shader) => self.project.position(shader),
-            Node::Output => self.project.output_position(),
+            NodeId::Shader(shader) => named(self.project.attached(shader))
+                .into_iter()
+                .enumerate()
+                .map(|(row, name)| (Port::at(Side::In, row), name))
+                .chain([(IMAGE_OUT, "color (Texture2D)".to_owned())])
+                .collect(),
+            NodeId::Uniform(uniform) => named(Some(uniform))
+                .into_iter()
+                .enumerate()
+                .map(|(row, name)| (Port::at(Side::Out, row), name))
+                .collect(),
+            NodeId::Output => vec![(IMAGE_IN, "image".to_owned())],
         }
     }
 
-    fn move_node(&mut self, node: Node, to: Position) {
-        match node {
-            Node::Shader(shader) => self.project.set_position(shader, to),
-            Node::Output => self.project.set_output_position(to),
-        }
+    fn port_state(&self, node: NodeId, port: Port) -> Wired {
+        let live = match (node, port.side) {
+            (NodeId::Shader(shader), Side::In) => self.project.attached(shader).is_some(),
+            (NodeId::Shader(shader), Side::Out) => self.project.output() == Some(shader),
+            (NodeId::Uniform(uniform), _) => self.project.uniform_target(uniform).is_some(),
+            (NodeId::Output, _) => self.project.output().is_some(),
+        };
+        if live { Wired::Live } else { Wired::Idle }
     }
 
-    fn start_drag(&mut self, node: Node, mouse: Point<Pixels>, cx: &mut Context<'_, Self>) {
+    fn start_drag(&mut self, node: NodeId, mouse: Point<Pixels>, cx: &mut Context<'_, Self>) {
         if self.file_busy {
             return;
         }
         let origin = self.canvas_origin.get();
-        let at = self.node_position(node);
+        let at = self.project.position(node);
         self.dragged = Some((
             node,
             point(
@@ -175,7 +356,7 @@ impl Workspace {
             (f32::from(event.position.x - origin.x - grab.x) / self.zoom).max(0.0),
             (f32::from(event.position.y - origin.y - grab.y) / self.zoom).max(0.0),
         ];
-        self.move_node(node, to);
+        self.project.set_position(node, to);
         cx.notify();
     }
 
@@ -184,19 +365,49 @@ impl Workspace {
         cx.notify();
     }
 
-    fn node_card(&self, node: Node, cx: &mut Context<'_, Self>) -> Div {
+    /// The highlighted card's shader, if a shader is what is highlighted. The
+    /// menu commands that act on a selection read it here, so they cannot act
+    /// on a card the author has clicked away from.
+    pub(super) fn selected(&self) -> Option<ShaderId> {
+        match self.selection.as_ref()?.node {
+            NodeId::Shader(shader) => Some(shader),
+            NodeId::Uniform(_) | NodeId::Output => None,
+        }
+    }
+
+    fn is_selected(&self, node: NodeId) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|selection| selection.node == node)
+    }
+
+    /// How many body rows a card lays out.
+    fn body_rows(&self, node: NodeId) -> usize {
+        match node {
+            NodeId::Output => 1,
+            NodeId::Uniform(uniform) => self.project.params(uniform).len(),
+            NodeId::Shader(shader) => self
+                .project
+                .attached(shader)
+                .map_or(0, |uniform| self.project.params(uniform).len())
+                .max(1),
+        }
+    }
+
+    fn node_card(&self, node: NodeId, cx: &mut Context<'_, Self>) -> Div {
         let zoom = self.zoom;
-        let at = self.node_position(node);
-        let selected = match node {
-            Node::Shader(shader) => {
-                self.editor.as_ref().map(|editor| editor.shader) == Some(shader)
-            }
-            Node::Output => false,
-        };
+        let at = self.project.position(node);
         let (tint, edge) = match node {
-            Node::Shader(_) => (SHADER_TINT, SHADER_EDGE),
-            Node::Output => (OUTPUT_TINT, OUTPUT_EDGE),
+            NodeId::Shader(_) => (SHADER_TINT, SHADER_EDGE),
+            NodeId::Uniform(_) => (UNIFORM_TINT, UNIFORM_EDGE),
+            NodeId::Output => (OUTPUT_TINT, OUTPUT_EDGE),
         };
+        let kind = match node {
+            NodeId::Shader(_) => "Fragment Shader Node",
+            NodeId::Uniform(_) => "Uniform Node",
+            NodeId::Output => "Output Node",
+        };
+        let title = self.node_title(node);
         div()
             .absolute()
             .left(px(at[0] * zoom))
@@ -205,18 +416,18 @@ impl Workspace {
             .text_size(px(SMALL_SIZE * zoom))
             .rounded_lg()
             .border_1()
-            .border_color(rgb(if selected { edge } else { BORDER }))
+            .border_color(rgb(if self.is_selected(node) { edge } else { BORDER }))
             .bg(rgb(CARD))
             .shadow_md()
-            .child(port_dot(node, zoom, self.port_state(node)))
+            // the dots sit in the card's own space, over the header and body
+            .children(
+                self.ports(node)
+                    .into_iter()
+                    .map(|(port, _)| self.port_dot(node, port, cx)),
+            )
             .child(
                 div()
-                    .id(match node {
-                        Node::Shader(shader) => {
-                            ("node-header", usize::try_from(shader).unwrap_or(0))
-                        }
-                        Node::Output => ("node-header", usize::MAX),
-                    })
+                    .id(SharedString::from(format!("node-header-{node}")))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -228,8 +439,10 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                            if let Node::Shader(shader) = node {
+                            if let NodeId::Shader(shader) = node {
                                 view.select_shader(Some(shader), window, cx);
+                            } else {
+                                view.select_node(node, window, cx);
                             }
                             view.start_drag(node, event.position, cx);
                         }),
@@ -238,98 +451,377 @@ impl Workspace {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(TITLE_SIZE * zoom))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(match node {
-                                        Node::Shader(shader) => shader_name(shader),
-                                        Node::Output => "Viewport Output".into(),
-                                    }),
-                            )
-                            .child(div().truncate().text_color(rgb(MUTED)).child(match node {
-                                Node::Shader(_) => "Fragment Shader Node",
-                                Node::Output => "Output Node",
-                            })),
+                            .child(self.card_title(node, title, cx))
+                            .child(div().truncate().text_color(rgb(MUTED)).child(kind)),
                     )
-                    .when_some(
-                        match node {
-                            Node::Shader(shader) => Some(shader),
-                            Node::Output => None,
-                        },
-                        |header, shader| {
-                            header.child(
-                                div()
-                                    .id(("remove", shader))
-                                    .cursor_pointer()
-                                    .child(icon("close", MUTED))
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.remove_shader(shader, window, cx);
-                                    })),
-                            )
-                        },
-                    ),
+                    .child(self.card_actions(node, cx)),
             )
             .child(self.node_body(node, cx))
+            .children(self.card_menu(node, cx))
     }
 
-    fn port(
+    /// A card's name, read as text until it is clicked and typed into.
+    fn card_title(&self, node: NodeId, title: String, cx: &mut Context<'_, Self>) -> Div {
+        let heading = div()
+            .text_size(px(TITLE_SIZE * self.zoom))
+            .font_weight(FontWeight::SEMIBOLD);
+        let Some(field) = self
+            .selection
+            .as_ref()
+            .filter(|_| self.renaming == Some(Rename::Title(node)))
+            .map(|held| held.title.clone())
+        else {
+            return heading.child(
+                div()
+                    .id(SharedString::from(format!("rename-{node}")))
+                    .truncate()
+                    .cursor_pointer()
+                    .child(title)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.start_rename(Rename::Title(node), window, cx);
+                    })),
+            );
+        };
+        heading
+            // typing in the field must not drag the card out from under it
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &gpui::MouseDownEvent, _, cx| cx.stop_propagation()),
+            )
+            .child(
+                Input::new(&field)
+                    .appearance(false)
+                    .disabled(self.file_busy),
+            )
+    }
+
+    /// What a card header offers beyond its name: a param, its own menu, and
+    /// the way to be rid of the node.
+    fn card_actions(&self, node: NodeId, cx: &mut Context<'_, Self>) -> Div {
+        let action = |glyph: &'static str, id: String, tint: u32| {
+            div()
+                .id(SharedString::from(id))
+                .flex_none()
+                .rounded_sm()
+                .cursor_pointer()
+                .child(icon(glyph, tint))
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .children(match node {
+                NodeId::Uniform(uniform) => {
+                    let full = self.file_busy || self.project.params(uniform).len() >= PARAMS_MAX;
+                    Some(
+                        action(
+                            "plus",
+                            format!("add-param-{uniform}"),
+                            if full { BORDER } else { MUTED },
+                        )
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.add_param(uniform, window, cx);
+                            },
+                        )),
+                    )
+                }
+                NodeId::Shader(_) | NodeId::Output => None,
+            })
+            .children(match node {
+                NodeId::Uniform(_) => Some(
+                    action("ellipsis", format!("menu-{node}"), MUTED).on_click(cx.listener(
+                        move |view, _, _, cx| {
+                            view.card_menu = (view.card_menu != Some(node)).then_some(node);
+                            cx.notify();
+                        },
+                    )),
+                ),
+                NodeId::Shader(_) | NodeId::Output => None,
+            })
+            .children(match node {
+                NodeId::Output => None,
+                _ => Some(
+                    action("close", format!("remove-{node}"), MUTED).on_click(cx.listener(
+                        move |view, _, window, cx| match node {
+                            NodeId::Shader(shader) => view.remove_shader(shader, window, cx),
+                            NodeId::Uniform(uniform) => view.remove_uniform(uniform, window, cx),
+                            NodeId::Output => {}
+                        },
+                    )),
+                ),
+            })
+    }
+
+    /// The card's own menu: where the params block is copied from, since it is
+    /// pasted into a shader rather than read off the card.
+    fn card_menu(&self, node: NodeId, cx: &mut Context<'_, Self>) -> Option<gpui::AnyElement> {
+        let NodeId::Uniform(uniform) = node else {
+            return None;
+        };
+        if self.card_menu != Some(node) {
+            return None;
+        }
+        let declaration = params_declaration(self.project.params(uniform));
+        Some(
+            div()
+                .on_mouse_down_out(cx.listener(|view, _: &gpui::MouseDownEvent, _, cx| {
+                    view.card_menu = None;
+                    cx.notify();
+                }))
+                .child(deferred(
+                    div()
+                        .absolute()
+                        .top(px(HEADER_HEIGHT * self.zoom))
+                        .right_0()
+                        .w(px(170.0))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(BORDER))
+                        .bg(rgb(PANEL))
+                        .shadow_lg()
+                        .p_1()
+                        .text_size(px(SMALL_SIZE))
+                        .child(match declaration {
+                            Some(wgsl) => div()
+                                .id("copy-params")
+                                .rounded_sm()
+                                .px_2()
+                                .py_1()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(BORDER)))
+                                .child("Copy params block")
+                                // mouse down, so dismissal cannot beat the
+                                // click, as in the toolbar menus
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |view, _, _, cx| {
+                                        view.card_menu = None;
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            wgsl.clone(),
+                                        ));
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element(),
+                            None => div()
+                                .px_2()
+                                .py_1()
+                                .text_color(rgb(MUTED))
+                                .child("No params to copy yet")
+                                .into_any_element(),
+                        }),
+                ))
+                .into_any_element(),
+        )
+    }
+
+    fn port_dot(
         &self,
-        node: Node,
-        label: &'static str,
+        node: NodeId,
+        port: Port,
         cx: &mut Context<'_, Self>,
     ) -> gpui::Stateful<Div> {
-        let live = self.port_state(node) == Port::Live;
-        let row = div()
+        let live = self.port_state(node, port) == Wired::Live;
+        let offset = dot_offset(node, port, self.zoom);
+        div()
+            .id(SharedString::from(port.id("dot", node)))
+            .absolute()
+            .left(px(offset.x))
+            .top(px(offset.y))
+            .size(px(DOT * self.zoom))
+            .rounded_full()
+            .border_1()
+            .border_color(rgb(if live { ACCENT } else { BORDER }))
+            .bg(rgb(if live { ACCENT } else { PANEL }))
+            .cursor_pointer()
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.wire_port(node, port.side, window, cx);
+            }))
+    }
+
+    fn port_row(
+        &self,
+        node: NodeId,
+        port: Port,
+        label: String,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui::Stateful<Div> {
+        let live = self.port_state(node, port) == Wired::Live;
+        div()
+            .id(SharedString::from(port.id("port", node)))
             .flex()
             .items_center()
             .h(px(ROW_HEIGHT * self.zoom))
             .truncate()
-            .text_color(rgb(if live { TEXT } else { MUTED }));
-        match node {
-            Node::Shader(shader) => row
-                .id(("port", shader))
-                .cursor_pointer()
-                .justify_end()
-                .child(label)
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.wire_output(Some(shader), window, cx);
-                })),
-            Node::Output => row
-                .id("port-output")
-                .cursor_pointer()
-                .child(label)
-                .on_click(cx.listener(|view, _, window, cx| view.wire_output(None, window, cx))),
-        }
+            .cursor_pointer()
+            .when(port.side == Side::Out, gpui::Styled::justify_end)
+            .text_color(rgb(if live { TEXT } else { MUTED }))
+            .child(label)
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.wire_port(node, port.side, window, cx);
+            }))
     }
 
-    fn node_body(&self, node: Node, cx: &mut Context<'_, Self>) -> Div {
+    fn node_body(&self, node: NodeId, cx: &mut Context<'_, Self>) -> Div {
         let zoom = self.zoom;
         let body = div()
             .flex()
             .flex_col()
-            .gap_1()
-            .px(px(12.0 * zoom))
+            .gap(px(ROW_GAP * zoom))
+            .px(px(10.0 * zoom))
             .py(px(BODY_PAD * zoom));
+        let ports = self.ports(node);
         match node {
-            Node::Shader(_) => body.child(self.port(node, "color (Texture2D)", cx)),
-            Node::Output => {
-                body.child(self.port(node, "image", cx))
-                    .children(self.frame.as_ref().map(|frame| {
+            // inputs down the left, the image leaving from the right of the
+            // first row, as the mock-up lays them out
+            NodeId::Shader(_) => body.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
                         div()
-                            .mt_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(ROW_GAP * zoom))
+                            .flex_1()
+                            .min_w_0()
+                            .children(
+                                ports.iter().filter(|(port, _)| port.side == Side::In).map(
+                                    |(port, name)| self.port_row(node, *port, name.clone(), cx),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div().flex().flex_col().gap(px(ROW_GAP * zoom)).children(
+                            ports
+                                .iter()
+                                .filter(|(port, _)| port.side == Side::Out)
+                                .map(|(port, name)| self.port_row(node, *port, name.clone(), cx)),
+                        ),
+                    ),
+            ),
+            // a card with no params still has the port the block leaves by,
+            // so the label stays to say what the dot beside it is
+            NodeId::Uniform(uniform) if self.project.params(uniform).is_empty() => body.children(
+                ports
+                    .into_iter()
+                    .map(|(port, name)| self.port_row(node, port, name, cx)),
+            ),
+            NodeId::Uniform(uniform) => body.children(
+                (0..self.project.params(uniform).len())
+                    .map(|slot| self.param_block(uniform, slot, cx)),
+            ),
+            NodeId::Output => body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(THUMB[1] * zoom))
+                    .child(div().flex_1().min_w_0().child(self.port_row(
+                        node,
+                        IMAGE_IN,
+                        "image".to_owned(),
+                        cx,
+                    )))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(THUMB[0] * zoom))
+                            .h(px(THUMB[1] * zoom))
                             .rounded_md()
                             .overflow_hidden()
-                            .h(px(48.0 * zoom))
-                            .child(
+                            .bg(rgb(PANEL))
+                            .children(self.frame.as_ref().map(|frame| {
                                 gpui::img(Arc::clone(frame))
                                     .size_full()
-                                    .object_fit(gpui::ObjectFit::Cover),
-                            )
-                    }))
-            }
+                                    .object_fit(gpui::ObjectFit::Cover)
+                            })),
+                    ),
+            ),
         }
+    }
+
+    /// One param on a Uniform card: its name, its value, the way to drop it,
+    /// and the slider that drives what the next frame renders with.
+    fn param_block(&self, uniform: UniformId, slot: usize, cx: &mut Context<'_, Self>) -> Div {
+        let zoom = self.zoom;
+        let row = self
+            .controls
+            .get(&uniform)
+            .and_then(|controls| controls.rows.get(slot));
+        let param = self.project.params(uniform).get(slot);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(ROW_GAP * zoom))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .h(px(ROW_HEIGHT * zoom))
+                    .font_family(MONO_FONT)
+                    .child(self.param_name(uniform, slot, cx))
+                    .child(div().flex_none().text_color(rgb(MUTED)).child(
+                        param.map_or_else(String::new, |param| format!("{:.2}", param.value)),
+                    ))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("drop-param-{uniform}-{slot}")))
+                            .flex_none()
+                            .cursor_pointer()
+                            .child(icon("close", MUTED))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.remove_param(uniform, slot, window, cx);
+                            })),
+                    ),
+            )
+            .children(row.map(|row| {
+                div()
+                    .h(px(SLIDER_HEIGHT * zoom))
+                    .child(Slider::new(&row.value).disabled(self.file_busy))
+            }))
+    }
+
+    /// A param's name, read as text until it is clicked and typed into. A name
+    /// WGSL would refuse reads red and is not stored.
+    fn param_name(&self, uniform: UniformId, slot: usize, cx: &mut Context<'_, Self>) -> Div {
+        let open = self.renaming == Some(Rename::Param(uniform, slot));
+        let field = self
+            .controls
+            .get(&uniform)
+            .and_then(|controls| controls.rows.get(slot))
+            .map(|row| row.name.clone());
+        let Some(field) = field.filter(|_| open) else {
+            let name = self
+                .project
+                .params(uniform)
+                .get(slot)
+                .map_or_else(String::new, |param| param.name.clone());
+            return div().flex_1().min_w_0().child(
+                div()
+                    .id(SharedString::from(format!("rename-param-{uniform}-{slot}")))
+                    .truncate()
+                    .cursor_pointer()
+                    .child(name)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.start_rename(Rename::Param(uniform, slot), window, cx);
+                    })),
+            );
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .when(self.name_refused(uniform, slot, cx), |cell| {
+                cell.text_color(rgb(ERROR))
+            })
+            .child(
+                Input::new(&field)
+                    .appearance(false)
+                    .disabled(self.file_busy),
+            )
     }
 
     fn zoom_controls(&self, cx: &mut Context<'_, Self>) -> Div {
@@ -372,25 +864,110 @@ impl Workspace {
             )
     }
 
-    pub(super) fn graph(&self, cx: &mut Context<'_, Self>) -> Div {
-        let wires: Vec<(Point<f32>, Point<f32>)> = self
-            .project
-            .output()
-            .map(|shader| {
-                (
-                    port_anchor(
-                        Node::Shader(shader),
-                        self.project.position(shader),
-                        self.zoom,
-                    ),
-                    port_anchor(Node::Output, self.project.output_position(), self.zoom),
-                )
+    // one button, as when a graph held one kind of node, now that it picks
+    fn add_node(&self, cx: &mut Context<'_, Self>) -> Div {
+        let open = self.add_menu;
+        let choices: [(&'static str, bool); 2] =
+            [("Fragment Shader", true), ("Uniform Node", false)];
+        div()
+            .relative()
+            .child(
+                button("add-node", "+ Add Node", self.control())
+                    .when(open, |button| button.bg(rgb(BORDER)))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.add_menu = !view.add_menu;
+                        cx.notify();
+                    })),
+            )
+            .when(open, |wrapper| {
+                wrapper
+                    .on_mouse_down_out(cx.listener(|view, _: &gpui::MouseDownEvent, _, cx| {
+                        view.add_menu = false;
+                        cx.notify();
+                    }))
+                    .child(deferred(
+                        div()
+                            .absolute()
+                            .top(px(28.0))
+                            .right_0()
+                            .w(px(170.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL))
+                            .shadow_lg()
+                            .p_1()
+                            .children(choices.map(|(label, shader)| {
+                                div()
+                                    .id(label)
+                                    .rounded_sm()
+                                    .px_2()
+                                    .py_1()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(BORDER)))
+                                    .child(label)
+                                    // mouse down, so dismissal cannot beat the
+                                    // click, as in the toolbar menus
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |view, _, window, cx| {
+                                            view.add_menu = false;
+                                            if shader {
+                                                view.add_shader(window, cx);
+                                            } else {
+                                                view.add_uniform(window, cx);
+                                            }
+                                        }),
+                                    )
+                            })),
+                    ))
             })
-            .into_iter()
-            .collect();
+    }
+
+    pub(super) fn graph(&self, cx: &mut Context<'_, Self>) -> Div {
+        let mut wires: Vec<(Point<f32>, Point<f32>)> = Vec::new();
+        for (from, to) in self.project.connections() {
+            let out = self.project.position(from);
+            let into = self.project.position(to);
+            // a Params block shows a wire per param, so the names on one card
+            // line up with the same names on the other
+            let rows = match from {
+                NodeId::Uniform(uniform) => self.project.params(uniform).len().max(1),
+                _ => 1,
+            };
+            for row in 0..rows {
+                let leaves = match from {
+                    NodeId::Uniform(_) => Port::at(Side::Out, row),
+                    _ => IMAGE_OUT,
+                };
+                let arrives = match from {
+                    NodeId::Uniform(_) => Port::at(Side::In, row),
+                    _ => IMAGE_IN,
+                };
+                wires.push((
+                    port_anchor(from, out, leaves, self.zoom),
+                    port_anchor(to, into, arrives, self.zoom),
+                ));
+            }
+        }
         let origin = Rc::clone(&self.canvas_origin);
-        let shaders: Vec<_> = self.project.shaders().collect();
+        let nodes: Vec<_> = self
+            .project
+            .shaders()
+            .map(NodeId::Shader)
+            .chain(self.project.uniforms().map(NodeId::Uniform))
+            .chain([NodeId::Output])
+            .collect();
         let zoom = self.zoom;
+        // a tall card is reached by scrolling to it, so the graph is laid out
+        // as far as its furthest corner rather than clipped to the pane
+        let reach = nodes.iter().fold(point(0.0_f32, 0.0_f32), |far, node| {
+            let at = self.project.position(*node);
+            point(
+                far.x.max(at[0] + NODE_WIDTH),
+                far.y.max(at[1] + card_height(*node, self.body_rows(*node))),
+            )
+        });
 
         pane("Graph Canvas", "git_graph", super::pane_menu()).child(
             div()
@@ -398,46 +975,54 @@ impl Workspace {
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
-                .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
-                    view.drag_node(event, cx);
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|view, _: &MouseUpEvent, _, cx| {
-                        if view.dragged.take().is_some() {
-                            cx.notify();
-                        }
-                    }),
-                )
                 .child(
-                    canvas(
-                        move |bounds, _, _| {
-                            origin.set(bounds.origin);
-                            bounds
-                        },
-                        move |_, bounds: Bounds<Pixels>, window, _| {
-                            super::wires::paint_grid(bounds, zoom, window);
-                            for (from, to) in &wires {
-                                super::wires::paint_wire(bounds.origin, *from, *to, zoom, window);
-                            }
-                        },
-                    )
-                    .absolute()
-                    .size_full(),
-                )
-                .children(
-                    shaders
-                        .into_iter()
-                        .map(|shader| self.node_card(Node::Shader(shader), cx)),
-                )
-                .child(self.node_card(Node::Output, cx))
-                .child(
-                    div().absolute().top_3().right_3().child(
-                        button("add-shader", "+ Add Node", self.control()).on_click(
-                            cx.listener(|view, _, window, cx| view.add_shader(window, cx)),
+                    div()
+                        .id("graph-scroll")
+                        .size_full()
+                        .overflow_scroll()
+                        .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
+                            view.drag_node(event, cx);
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|view, _: &MouseUpEvent, _, cx| {
+                                if view.dragged.take().is_some() {
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .w(px((reach.x + MARGIN) * zoom))
+                                .h(px((reach.y + MARGIN) * zoom))
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            origin.set(bounds.origin);
+                                            bounds
+                                        },
+                                        move |_, bounds: Bounds<Pixels>, window, _| {
+                                            super::wires::paint_grid(bounds, zoom, window);
+                                            for (from, to) in &wires {
+                                                super::wires::paint_wire(
+                                                    bounds.origin,
+                                                    *from,
+                                                    *to,
+                                                    zoom,
+                                                    window,
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .absolute()
+                                    .size_full(),
+                                )
+                                .children(nodes.into_iter().map(|node| self.node_card(node, cx))),
                         ),
-                    ),
                 )
+                // the controls stay put while the graph scrolls under them
+                .child(div().absolute().top_3().right_3().child(self.add_node(cx)))
                 .child(self.zoom_controls(cx)),
         )
     }
@@ -447,22 +1032,38 @@ impl Workspace {
 mod tests {
     use super::*;
 
+    // a card taller than the pane is reached by scrolling, so the graph has to
+    // be laid out past its last row
+    #[test]
+    fn a_card_is_as_tall_as_the_rows_it_lays_out() {
+        for node in [NodeId::Shader(1), NodeId::Uniform(1), NodeId::Output] {
+            for count in [0, 1, 2, PARAMS_MAX] {
+                let last = u8::try_from(count.max(1) - 1).unwrap();
+                let bottom = row_center(node, last) + ROW_HEIGHT / 2.0 + BODY_PAD;
+                let height = card_height(node, count);
+                assert!(height >= bottom, "{node} with {count}: {height} < {bottom}");
+            }
+        }
+    }
+
     // the wire used to be aimed with its own constants, and drifted
     #[test]
     fn a_wire_anchors_on_the_centre_of_the_painted_dot() {
         let at: Position = [120.0, 64.0];
         for zoom in [0.5, 1.0, 1.7, 2.0] {
-            for node in [Node::Shader(1), Node::Output] {
-                let offset = dot_offset(node, zoom);
-                let centre = point(
-                    at[0] * zoom + offset.x + DOT * zoom / 2.0,
-                    at[1] * zoom + offset.y + DOT * zoom / 2.0,
-                );
-                let anchor = port_anchor(node, at, zoom);
-                assert!(
-                    (anchor.x - centre.x).abs() < 0.001 && (anchor.y - centre.y).abs() < 0.001,
-                    "anchor {anchor:?} missed the dot centre {centre:?} at zoom {zoom}"
-                );
+            for node in [NodeId::Shader(1), NodeId::Uniform(1), NodeId::Output] {
+                for port in [IMAGE_IN, IMAGE_OUT, Port::at(Side::Out, 2)] {
+                    let offset = dot_offset(node, port, zoom);
+                    let centre = point(
+                        at[0] * zoom + offset.x + DOT * zoom / 2.0,
+                        at[1] * zoom + offset.y + DOT * zoom / 2.0,
+                    );
+                    let anchor = port_anchor(node, at, port, zoom);
+                    assert!(
+                        (anchor.x - centre.x).abs() < 0.001 && (anchor.y - centre.y).abs() < 0.001,
+                        "anchor {anchor:?} missed the dot centre {centre:?} at zoom {zoom}"
+                    );
+                }
             }
         }
     }

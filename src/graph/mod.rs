@@ -4,4 +4,6 @@ mod io;
 mod model;
 mod topo;
 
-pub(crate) use model::{Position, Project, ShaderId};
+pub(crate) use model::{
+    NodeId, PAD_PREFIX, PARAMS_MAX, Param, Position, Project, ShaderId, UniformId,
+};

@@ -17,26 +17,25 @@ impl Project {
         Self::validate(serde_json::from_str(source)?)
     }
 
-    fn validate(project: Self) -> io::Result<Self> {
-        if project.version != VERSION {
+    fn validate(mut project: Self) -> io::Result<Self> {
+        if project.version == 0 || project.version > VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Unsupported project version {}", project.version),
             ));
         }
-        if project
-            .output()
-            .is_some_and(|id| project.source(id).is_none())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Output references a missing shader",
-            ));
+        project.upgrade();
+        if let Some(problem) = project.problem() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, problem));
         }
         Ok(project)
     }
 
     pub(crate) fn save(&self, path: &Path) -> io::Result<()> {
+        // never overwrite good work with a file that cannot be reopened
+        if let Some(problem) = self.problem() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, problem));
+        }
         // write beside the project so the final rename is atomic
         let parent = path
             .parent()
@@ -53,6 +52,7 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph::model::NodeId;
 
     #[test]
     fn round_trips_the_connected_shader_and_its_invalid_draft() {
@@ -69,5 +69,53 @@ mod tests {
         assert_eq!(reopened, project);
         assert_eq!(reopened.source(second), Some(draft));
         assert_eq!(reopened.output(), Some(second));
+    }
+
+    #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "a position is stored verbatim, so it comes back bit for bit"
+    )]
+    fn a_version_1_project_keeps_its_output_and_its_cards() {
+        let project = Project::parse(
+            r#"{
+                "version": 1,
+                "shaders": { "1": "@fragment\nfn fs_main() {}\n" },
+                "output": 1,
+                "positions": { "1": [12.0, 34.0] },
+                "output_at": [56.0, 78.0]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(project.output(), Some(1));
+        assert_eq!(project.position(NodeId::Shader(1)), [12.0, 34.0]);
+        assert_eq!(project.position(NodeId::Output), [56.0, 78.0]);
+
+        // and the upgrade is what gets written back, not the version 1 fields
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("graph.json");
+        project.save(&path).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("output_at"), "{written}");
+        assert_eq!(Project::open(&path).unwrap(), project);
+    }
+
+    #[test]
+    fn a_version_1_project_still_has_to_connect_a_shader_that_exists() {
+        let dangling = Project::parse(r#"{ "version": 1, "shaders": { "1": "" }, "output": 2 }"#);
+        assert!(dangling.is_err());
+        assert!(Project::parse(r#"{ "version": 3, "shaders": {} }"#).is_err());
+    }
+
+    #[test]
+    fn the_bundled_preset_opens() {
+        let preset = include_str!("../../assets/presets/01_animated_plasma.json");
+        let project = Project::parse(preset).unwrap();
+        assert_eq!(project.name(), Some("Animated Plasma"));
+        assert_eq!(
+            project.title(NodeId::Uniform(1)),
+            Some("Plasma Controls"),
+            "a preset names its cards"
+        );
     }
 }
