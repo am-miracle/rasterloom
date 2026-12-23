@@ -24,7 +24,9 @@ impl Workspace {
             project,
             path: None,
             editor: None,
-            sliders: None,
+            selection: None,
+            renaming: None,
+            controls: std::collections::BTreeMap::new(),
             renderer: Arc::new(PreviewRenderer::default()),
             clock: Instant::now(),
             frame: None,
@@ -39,6 +41,7 @@ impl Workspace {
             zoom: 1.0,
             menu: None,
             add_menu: false,
+            card_menu: None,
             panel: PreviewPanel {
                 visible: true,
                 properties: true,
@@ -100,7 +103,7 @@ impl Render for Workspace {
                             resizable_panel()
                                 .size(px(480.0))
                                 .size_range(px(240.0)..px(1400.0))
-                                .child(self.editor(cx)),
+                                .child(self.editor()),
                         )
                         .when(self.panel.visible, |panes| {
                             panes.child(

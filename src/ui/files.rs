@@ -67,6 +67,10 @@ impl Workspace {
                             workspace.saved_project = project.clone();
                             workspace.project = project;
                             workspace.path = path;
+                            // the fields held for the old graph's cards carry
+                            // its titles, whatever ids the new graph reuses
+                            workspace.selection = None;
+                            workspace.renaming = None;
                             let shader = workspace
                                 .project
                                 .output()

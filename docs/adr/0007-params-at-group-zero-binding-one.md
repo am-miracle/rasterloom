@@ -2,7 +2,7 @@
 
 A Uniform node declares named params with a range, and Rasterloom writes their values into a `Params` block at group 0, binding 1 — the address [0005](0005-globals-uniform-at-group-zero.md) reserved for it. The block holds a fixed sixteen `f32` slots whether or not a Uniform node is connected, so the one bind group layout and the one pipeline layout that ADR 0005 argues for still describe every shader, and a shader with no params binds the same zero-filled buffer rather than a different layout. Sixteen sliders is more than a fragment stage wants to read by hand, and the alternative — a layout per param count — would recompile every pipeline whenever a slider is added.
 
-The shader declares the struct itself, as it does for `Globals`. Generating a prelude and prepending it to the source would shift the line numbers in every wgpu diagnostic the editor shows, and [0004](0004-save-shader-source-as-authored.md) says a project stores the WGSL the user wrote. Instead the inspector shows the declaration the current params generate, to paste in:
+The shader declares the struct itself, as it does for `Globals`. Generating a prelude and prepending it to the source would shift the line numbers in every wgpu diagnostic the editor shows, and [0004](0004-save-shader-source-as-authored.md) says a project stores the WGSL the user wrote. Instead the Uniform card's menu copies the declaration the current params generate, to paste in:
 
 ```wgsl
 struct Params {

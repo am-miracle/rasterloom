@@ -1,22 +1,18 @@
-//! controls for the active node: the file it edits, and the params of the
-//! Uniform node feeding it
+//! the controls behind a card: which name is being typed into, and the slider
+//! and rename plumbing the canvas paints
 
-use gpui::{ClipboardItem, Context, Div, SharedString, Window, div, prelude::*, px, rgb};
+use gpui::{App, Context, Div, Window, div, prelude::*, px, rgb};
 use gpui_component::{
-    input::{Input, InputEvent, InputState},
-    slider::{Slider, SliderEvent, SliderState},
+    input::{InputEvent, InputState},
+    slider::{SliderEvent, SliderState},
 };
 
 use crate::{
-    gpu::params_declaration,
-    graph::{NodeId, PARAMS_MAX, Param, UniformId},
-    state::{Editor, SliderRow, Sliders},
+    graph::{NodeId, Param, ShaderId, UniformId},
+    state::{Controls, Rename, Selection, SliderRow},
 };
 
-use super::{
-    BORDER, Control, ERROR, MONO_FONT, MUTED, PANEL, SMALL_SIZE, TEXT, UNIFORM_EDGE, Workspace,
-    button, icon, viewport::Start,
-};
+use super::{BORDER, MONO_FONT, MUTED, SMALL_SIZE, Workspace, viewport::Start};
 
 // a slider crosses its range in this many positions
 const STEPS: f32 = 200.0;
@@ -44,59 +40,72 @@ fn value_at(param: &Param, fraction: f32) -> f32 {
     param.min + fraction * (param.max - param.min)
 }
 
-pub(super) fn active_node(active: &Editor, control: Control) -> Div {
+pub(super) fn active_node(shader: ShaderId) -> Div {
     div()
         .flex()
         .items_center()
         .gap_2()
         .px_3()
         .py_2()
+        .font_family(MONO_FONT)
         .text_size(px(SMALL_SIZE))
         .border_b_1()
         .border_color(rgb(BORDER))
         .child(super::icon("file_code", MUTED))
         .child(
-            div().flex_1().min_w_0().child(
-                Input::new(&active.title)
-                    .appearance(false)
-                    .disabled(control.is_disabled()),
-            ),
-        )
-        .child(
             div()
-                .flex_none()
+                .flex_1()
                 .truncate()
-                .font_family(MONO_FONT)
                 .text_color(rgb(MUTED))
-                .child(format!("fragment-shader-{}.wgsl", active.shader)),
+                .child(format!("fragment-shader-{shader}.wgsl")),
         )
 }
 
 impl Workspace {
-    /// Build a row of controls for each param of the Uniform node feeding the
-    /// selected shader. Called whenever that set changes, never for a value.
-    pub(super) fn rebuild_sliders(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let attached = self
-            .selected()
-            .and_then(|shader| self.project.attached(shader));
-        let sliders = attached.map(|uniform| {
-            let node = NodeId::Uniform(uniform);
-            let (title, subscription) =
-                super::title_input(node, self.project.title(node), window, cx);
-            Sliders {
-                uniform,
-                title,
-                rows: self
+    /// Highlight a card and hold the field its title is typed into.
+    pub(super) fn select_node(
+        &mut self,
+        node: NodeId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|held| held.node == node)
+        {
+            return;
+        }
+        self.renaming = None;
+        let (title, subscription) = super::title_input(node, self.project.title(node), window, cx);
+        self.selection = Some(Selection {
+            node,
+            title,
+            _subscription: subscription,
+        });
+        cx.notify();
+    }
+
+    /// Build the controls for every Uniform node. Called whenever a node or a
+    /// param appears or goes, never when a value moves.
+    pub(super) fn rebuild_controls(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let controls = self
+            .project
+            .uniforms()
+            .map(|uniform| {
+                let rows = self
                     .project
                     .params(uniform)
                     .iter()
                     .enumerate()
-                    .map(|(slot, param)| slider_row(slot, param, window, cx))
-                    .collect(),
-                _title_subscription: subscription,
-            }
-        });
-        self.sliders = sliders;
+                    .map(|(slot, param)| slider_row(uniform, slot, param, window, cx))
+                    .collect();
+                (uniform, Controls { rows })
+            })
+            .collect();
+        self.controls = controls;
+        // the fields a rename was pointing at have just been replaced
+        self.renaming = None;
         cx.notify();
     }
 
@@ -120,15 +129,23 @@ impl Workspace {
         cx.notify();
     }
 
-    fn add_param(&mut self, uniform: UniformId, window: &mut Window, cx: &mut Context<'_, Self>) {
+    pub(super) fn add_param(
+        &mut self,
+        uniform: UniformId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.file_busy || !self.project.add_param(uniform) {
             return;
         }
-        self.rebuild_sliders(window, cx);
+        self.rebuild_controls(window, cx);
         self.params_changed(uniform, window, cx);
+        // a fresh param is called `p3`, so it is added ready to be named
+        let slot = self.project.params(uniform).len().saturating_sub(1);
+        self.start_rename(Rename::Param(uniform, slot), window, cx);
     }
 
-    fn remove_param(
+    pub(super) fn remove_param(
         &mut self,
         uniform: UniformId,
         slot: usize,
@@ -139,165 +156,49 @@ impl Workspace {
             return;
         }
         self.project.remove_param(uniform, slot);
-        self.rebuild_sliders(window, cx);
+        self.rebuild_controls(window, cx);
         self.params_changed(uniform, window, cx);
     }
 
-    fn param_row(
-        &self,
-        uniform: UniformId,
-        slot: usize,
-        row: &SliderRow,
+    /// Open one of a card's names as a field, and put the caret in it.
+    pub(super) fn start_rename(
+        &mut self,
+        rename: Rename,
+        window: &mut Window,
         cx: &mut Context<'_, Self>,
-    ) -> Div {
-        let params = self.project.params(uniform);
-        let stored = params.get(slot);
-        let refused = stored.is_some_and(|param| param.name != row.name.read(cx).value());
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(96.0))
-                            .font_family(MONO_FONT)
-                            .text_size(px(SMALL_SIZE))
-                            .text_color(rgb(if refused { ERROR } else { TEXT }))
-                            .child(
-                                Input::new(&row.name)
-                                    .appearance(false)
-                                    .disabled(self.file_busy),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Slider::new(&row.value).disabled(self.file_busy)),
-                    )
-                    .child(
-                        div()
-                            .w(px(40.0))
-                            .font_family(MONO_FONT)
-                            .text_size(px(SMALL_SIZE))
-                            .text_color(rgb(MUTED))
-                            .child(
-                                stored.map_or_else(String::new, |param| {
-                                    format!("{:.2}", param.value)
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("remove-param-{slot}")))
-                            .cursor_pointer()
-                            .child(icon("close", MUTED))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.remove_param(uniform, slot, window, cx);
-                            })),
-                    ),
-            )
-            .when(refused, |row| {
-                row.child(
-                    div()
-                        .text_size(px(SMALL_SIZE))
-                        .text_color(rgb(ERROR))
-                        .child("Not a usable WGSL member name, so it was not stored"),
-                )
-            })
+    ) {
+        if self.file_busy {
+            return;
+        }
+        self.renaming = Some(rename);
+        let input = match rename {
+            Rename::Title(_) => self.selection.as_ref().map(|held| held.title.clone()),
+            Rename::Param(uniform, slot) => self
+                .controls
+                .get(&uniform)
+                .and_then(|controls| controls.rows.get(slot))
+                .map(|row| row.name.clone()),
+        };
+        if let Some(input) = input {
+            input.update(cx, |state, cx| state.focus(window, cx));
+        }
+        cx.notify();
     }
 
-    pub(super) fn params_panel(&self, cx: &mut Context<'_, Self>) -> Option<Div> {
-        let sliders = self.sliders.as_ref()?;
-        let uniform = sliders.uniform;
-        let full = if self.file_busy || self.project.params(uniform).len() >= PARAMS_MAX {
-            Control::Disabled
-        } else {
-            Control::Active
-        };
-        let declaration = params_declaration(self.project.params(uniform));
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .p_3()
-                .border_b_1()
-                .border_color(rgb(BORDER))
-                .bg(rgb(PANEL))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(icon("blocks", UNIFORM_EDGE))
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&sliders.title)
-                                    .appearance(false)
-                                    .disabled(self.file_busy),
-                            ),
-                        )
-                        // the declaration is there to be pasted into a shader
-                        .children(declaration.clone().map(|wgsl| {
-                            button("copy-params", "Copy", self.control()).on_click(cx.listener(
-                                move |_, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(wgsl.clone()));
-                                },
-                            ))
-                        }))
-                        .child(button("add-param", "+ Param", full).on_click(cx.listener(
-                            move |view, _, window, cx| view.add_param(uniform, window, cx),
-                        ))),
-                )
-                // sixteen rows would otherwise push the editor off the pane
-                .child(
-                    div()
-                        .id("params-rows")
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .max_h(px(208.0))
-                        .overflow_y_scroll()
-                        .children(
-                            sliders
-                                .rows
-                                .iter()
-                                .enumerate()
-                                .map(|(slot, row)| self.param_row(uniform, slot, row, cx)),
-                        ),
-                )
-                .children(declaration.map(|declaration| {
-                    div()
-                        .id("params-declaration")
-                        .max_h(px(132.0))
-                        .overflow_y_scroll()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .p_2()
-                        .font_family(MONO_FONT)
-                        .text_size(px(SMALL_SIZE))
-                        .text_color(rgb(MUTED))
-                        .child(declaration)
-                }))
-                .when(sliders.rows.is_empty(), |panel| {
-                    panel.child(
-                        div()
-                            .text_color(rgb(MUTED))
-                            .child("Add a param to give this shader a slider."),
-                    )
-                }),
-        )
+    /// Whether what was typed into a param's field was kept. A refused name
+    /// leaves the stored one in place, and the field reads red until it is
+    /// something WGSL will take.
+    pub(super) fn name_refused(&self, uniform: UniformId, slot: usize, cx: &App) -> bool {
+        self.controls
+            .get(&uniform)
+            .and_then(|controls| controls.rows.get(slot))
+            .zip(self.project.params(uniform).get(slot))
+            .is_some_and(|(row, param)| param.name != row.name.read(cx).value())
     }
 }
 
 fn slider_row(
+    uniform: UniformId,
     slot: usize,
     param: &Param,
     window: &mut Window,
@@ -312,15 +213,31 @@ fn slider_row(
             .default_value(fraction(param))
     });
     let renamed = cx.subscribe_in(&name, window, move |workspace, input, event, _, cx| {
-        if matches!(event, InputEvent::Change) {
-            let Some(uniform) = workspace.sliders.as_ref().map(|sliders| sliders.uniform) else {
-                return;
-            };
-            let typed = input.read(cx).value().to_string();
-            // a refused name leaves the stored one in place, which is what
-            // marks the row as unusable
-            workspace.project.rename_param(uniform, slot, &typed);
-            cx.notify();
+        // a file dialog is holding a copy of the project to replace this one
+        if workspace.file_busy {
+            return;
+        }
+        match event {
+            InputEvent::Change => {
+                let typed = input.read(cx).value().to_string();
+                // a refused name leaves the stored one in place, which is what
+                // marks the field as unusable
+                workspace.project.rename_param(uniform, slot, &typed);
+                cx.notify();
+            }
+            // a refused name keeps the field open, red, rather than vanishing
+            // with what was typed into it
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                // only this field closes its own rename: a blur can arrive
+                // after the next field has opened
+                if workspace.renaming == Some(Rename::Param(uniform, slot))
+                    && !workspace.name_refused(uniform, slot, cx)
+                {
+                    workspace.renaming = None;
+                    cx.notify();
+                }
+            }
+            InputEvent::Focus => {}
         }
     });
     let moved = cx.subscribe_in(&value, window, move |workspace, _, event, window, cx| {
@@ -329,9 +246,6 @@ fn slider_row(
         if workspace.file_busy {
             return;
         }
-        let Some(uniform) = workspace.sliders.as_ref().map(|sliders| sliders.uniform) else {
-            return;
-        };
         let Some(value) = workspace
             .project
             .params(uniform)

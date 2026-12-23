@@ -18,7 +18,10 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 
-use crate::{graph::NodeId, state::Workspace};
+use crate::{
+    graph::NodeId,
+    state::{Rename, Workspace},
+};
 
 pub(crate) use toolbar::Menu;
 
@@ -40,12 +43,12 @@ const OK: u32 = 0x22_c55e;
 const ERROR: u32 = 0xf8_7171;
 
 // each node kind gets its own header tint and edge
-const SHADER_TINT: u32 = 0x5c_3419;
-const SHADER_EDGE: u32 = 0xd9_7706;
-const OUTPUT_TINT: u32 = 0x2e_2249;
+const SHADER_TINT: u32 = 0x24_3a43;
+const SHADER_EDGE: u32 = 0x2d_d4bf;
+const OUTPUT_TINT: u32 = 0x31_2a4e;
 const OUTPUT_EDGE: u32 = 0x8b_5cf6;
-const UNIFORM_TINT: u32 = 0x12_3a3a;
-const UNIFORM_EDGE: u32 = 0x2d_d4bf;
+const UNIFORM_TINT: u32 = 0x33_305c;
+const UNIFORM_EDGE: u32 = 0x8b_8cf0;
 
 const UI_FONT: &str = "Inter";
 const MONO_FONT: &str = "JetBrains Mono";
@@ -108,11 +111,25 @@ fn title_input(
     });
     let subscription = cx.subscribe_in(&input, window, move |workspace, input, event, _, cx| {
         // a file dialog is holding a copy of the project to replace this one
-        if matches!(event, InputEvent::Change) && !workspace.file_busy {
-            let typed = input.read(cx).value().to_string();
-            if workspace.project.set_title(node, &typed) {
-                cx.notify();
+        if workspace.file_busy {
+            return;
+        }
+        match event {
+            InputEvent::Change => {
+                let typed = input.read(cx).value().to_string();
+                if workspace.project.set_title(node, &typed) {
+                    cx.notify();
+                }
             }
+            // only this field closes its own rename: a blur can arrive after
+            // the next field has opened
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                if workspace.renaming == Some(Rename::Title(node)) {
+                    workspace.renaming = None;
+                    cx.notify();
+                }
+            }
+            InputEvent::Focus => {}
         }
     });
     (input, subscription)

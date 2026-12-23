@@ -8,30 +8,46 @@ use gpui::{
 use crate::graph::ShaderId;
 
 use super::{
-    ACCENT, BORDER, CHROME, CONTROL, LABEL_SIZE, MUTED, PANEL, Workspace, files::FileAction,
-    icon_button, presets::PRESETS,
+    ACCENT, BORDER, CHROME, CONTROL, Control, LABEL_SIZE, MUTED, PANEL, Workspace,
+    files::FileAction, icon_button, presets::PRESETS,
 };
 
 impl Workspace {
-    fn menu_items(&self, menu: Menu) -> Vec<(&'static str, Action)> {
-        let selected = self.editor.as_ref().map(|editor| editor.shader);
+    fn menu_items(&self, menu: Menu) -> Vec<(&'static str, Action, Control)> {
+        // a command that acts on the selection is only offered while a shader
+        // is what the canvas has highlighted
+        let selected = self.selected();
+        let on_shader = if selected.is_some() {
+            Control::Active
+        } else {
+            Control::Disabled
+        };
+        let always = Control::Active;
         match menu {
             Menu::File => vec![
-                ("New", Action::File(FileAction::New)),
-                ("Open…", Action::File(FileAction::Open)),
-                ("Save", Action::File(FileAction::Save)),
-                ("Quit", Action::Quit),
+                ("New", Action::File(FileAction::New), always),
+                ("Open…", Action::File(FileAction::Open), always),
+                ("Save", Action::File(FileAction::Save), always),
+                ("Quit", Action::Quit, always),
             ],
             Menu::Edit => vec![
-                ("Add Fragment Shader", Action::AddShader),
-                ("Add Uniform Node", Action::AddUniform),
-                ("Remove Selected Shader", Action::RemoveShader(selected)),
+                ("Add Fragment Shader", Action::AddShader, always),
+                ("Add Uniform Node", Action::AddUniform, always),
+                (
+                    "Remove Selected Shader",
+                    Action::RemoveShader(selected),
+                    on_shader,
+                ),
             ],
             Menu::Graph => vec![
-                ("Connect Selected to Output", Action::Connect(selected)),
-                ("Disconnect Output", Action::Connect(None)),
-                ("Reset Node Layout", Action::ResetLayout),
-                ("Reset Zoom", Action::ResetZoom),
+                (
+                    "Connect Selected to Output",
+                    Action::Connect(selected),
+                    on_shader,
+                ),
+                ("Disconnect Output", Action::Connect(None), always),
+                ("Reset Node Layout", Action::ResetLayout, always),
+                ("Reset Zoom", Action::ResetZoom, always),
             ],
         }
     }
@@ -41,7 +57,7 @@ impl Workspace {
         match action {
             Action::File(file) => self.file_action(file, window, cx),
             Action::AddShader => self.add_shader(window, cx),
-            Action::AddUniform => self.add_uniform(cx),
+            Action::AddUniform => self.add_uniform(window, cx),
             Action::RemoveShader(Some(shader)) => self.remove_shader(shader, window, cx),
             Action::Connect(shader) => self.wire_output(shader, window, cx),
             Action::ResetLayout => {
@@ -92,24 +108,34 @@ impl Workspace {
                         .bg(rgb(PANEL))
                         .shadow_lg()
                         .p_1()
-                        .children(self.menu_items(menu).into_iter().map(|(label, action)| {
-                            div()
-                                .id(label)
-                                .rounded_sm()
-                                .px_2()
-                                .py_1()
-                                .text_size(px(LABEL_SIZE))
-                                .cursor_pointer()
-                                .hover(|style| style.bg(rgb(BORDER)))
-                                .child(label)
-                                // mouse down, so dismissal cannot beat the click
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |view, _, window, cx| {
-                                        view.run_action(action, window, cx);
-                                    }),
-                                )
-                        })),
+                        .children(self.menu_items(menu).into_iter().map(
+                            |(label, action, control)| {
+                                let disabled = control.is_disabled();
+                                div()
+                                    .id(label)
+                                    .rounded_sm()
+                                    .px_2()
+                                    .py_1()
+                                    .text_size(px(LABEL_SIZE))
+                                    .when(disabled, |item| item.text_color(rgb(MUTED)))
+                                    .when(!disabled, |item| {
+                                        item.cursor_pointer().hover(|style| style.bg(rgb(BORDER)))
+                                    })
+                                    .child(label)
+                                    // mouse down, so dismissal cannot beat the click
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |view, _, window, cx| {
+                                            if disabled {
+                                                view.menu = None;
+                                                cx.notify();
+                                            } else {
+                                                view.run_action(action, window, cx);
+                                            }
+                                        }),
+                                    )
+                            },
+                        )),
                 ))
             })
     }

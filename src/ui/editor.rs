@@ -40,26 +40,27 @@ impl Workspace {
                     }
                 },
             );
-            let node = NodeId::Shader(shader);
-            let title = super::title_input(node, self.project.title(node), window, cx);
             Some(Editor {
                 shader,
                 input,
-                title: title.0,
-                _subscriptions: [subscription, title.1],
+                _subscription: subscription,
             })
         });
-        self.rebuild_sliders(window, cx);
+        if let Some(shader) = shader {
+            self.select_node(NodeId::Shader(shader), window, cx);
+        } else {
+            self.selection = None;
+        }
+        self.rebuild_controls(window, cx);
     }
 
-    pub(super) fn editor(&self, cx: &mut Context<'_, Self>) -> Div {
+    pub(super) fn editor(&self) -> Div {
         let editor = pane("WGSL Editor", "code", super::pane_menu());
         let Some(active) = &self.editor else {
             return editor.child(empty("Select a fragment shader"));
         };
         editor
-            .child(super::inspector::active_node(active, self.control()))
-            .children(self.params_panel(cx))
+            .child(super::inspector::active_node(active.shader))
             .child(
                 div()
                     .flex_1()

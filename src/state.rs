@@ -2,6 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -34,12 +35,27 @@ pub(crate) enum Scale {
     Actual,
 }
 
-/// The inspector's slider rows, rebuilt whenever the params they edit change.
-pub(crate) struct Sliders {
-    pub(crate) uniform: UniformId,
-    pub(crate) title: Entity<InputState>,
+/// One Uniform node's live controls, rebuilt whenever its params change.
+///
+/// Every Uniform node has a set, because the sliders are painted on its card
+/// rather than on whichever node the editor is showing.
+pub(crate) struct Controls {
     pub(crate) rows: Vec<SliderRow>,
-    pub(crate) _title_subscription: Subscription,
+}
+
+/// The highlighted node, and the field its title is typed into.
+pub(crate) struct Selection {
+    pub(crate) node: NodeId,
+    pub(crate) title: Entity<InputState>,
+    pub(crate) _subscription: Subscription,
+}
+
+/// The one name a card is showing as a field rather than as text. Everything
+/// is edited in place, so only one of them is open at a time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rename {
+    Title(NodeId),
+    Param(UniformId, usize),
 }
 
 pub(crate) struct SliderRow {
@@ -51,8 +67,7 @@ pub(crate) struct SliderRow {
 pub(crate) struct Editor {
     pub(crate) shader: ShaderId,
     pub(crate) input: Entity<InputState>,
-    pub(crate) title: Entity<InputState>,
-    pub(crate) _subscriptions: [Subscription; 2],
+    pub(crate) _subscription: Subscription,
 }
 
 pub(crate) struct Workspace {
@@ -60,7 +75,9 @@ pub(crate) struct Workspace {
     pub(crate) saved_project: Project,
     pub(crate) path: Option<PathBuf>,
     pub(crate) editor: Option<Editor>,
-    pub(crate) sliders: Option<Sliders>,
+    pub(crate) selection: Option<Selection>,
+    pub(crate) renaming: Option<Rename>,
+    pub(crate) controls: BTreeMap<UniformId, Controls>,
     pub(crate) renderer: Arc<PreviewRenderer>,
     pub(crate) clock: Instant,
     pub(crate) frame: Option<Arc<RenderImage>>,
@@ -78,6 +95,8 @@ pub(crate) struct Workspace {
     pub(crate) zoom: f32,
     pub(crate) menu: Option<Menu>,
     pub(crate) add_menu: bool,
+    // the card whose own menu is open, at most one across the canvas
+    pub(crate) card_menu: Option<NodeId>,
     pub(crate) panel: PreviewPanel,
     pub(crate) branch: Option<String>,
     pub(crate) preview_task: Option<Task<()>>,

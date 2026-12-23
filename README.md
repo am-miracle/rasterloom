@@ -54,9 +54,9 @@ struct Globals {
 
 ## Params and the Uniform node
 
-A Uniform node gives one shader up to sixteen named params on sliders. Add it from **+ Add Node**, click its **params** port to attach it to the shader you have selected, then add params and rename them. One Uniform node feeds one shader, so attaching it elsewhere moves it.
+A Uniform node gives one shader up to sixteen named params, each a row on its card. Add it from **+ Add Node**, click its port to attach it to the shader you have selected, then build the block on the card itself: **+** in its header adds a param, clicking a name opens it for renaming, and the **×** on a row drops it. One Uniform node feeds one shader, so attaching it elsewhere moves it.
 
-Their values go into a `Params` block at group 0, binding 1. The shader declares the matching struct itself, as it does for `Globals`, and **Copy** puts the declaration the panel generates on the clipboard:
+Their values go into a `Params` block at group 0, binding 1. The shader declares the matching struct itself, as it does for `Globals`, and **Copy params block** in the card's **⋯** menu puts the generated declaration on the clipboard:
 
 ```wgsl
 struct Params {
@@ -69,6 +69,8 @@ struct Params {
 @group(0) @binding(1) var<uniform> params: Params;
 ```
 
+One connection carries the whole block, so an empty card shows a single **params** port and a card with members shows one port per param. Clicking any of them, on either card, attaches or detaches all of them together.
+
 Members follow the order the node lists its params in, so renaming or reordering one changes the declaration the shader has to match. A name has to work as a WGSL member name, and the field turns red and keeps the stored name if it will not. New params range from 0 to 1; to widen that, edit `min` and `max` in the project file.
 
 Why the block sits there, what the padding is for and which names are refused are in [ADR 0007](docs/adr/0007-params-at-group-zero-binding-one.md).
@@ -80,14 +82,17 @@ Why the block sits there, what the padding is for and which names are refused ar
 | Edit a shader | Click its card on the Graph Canvas |
 | Move a card | Drag its header |
 | Add a node | **+ Add Node** on the canvas, or **Edit → Add Fragment Shader / Add Uniform Node** |
-| Rename a node | Its title field, in the editor strip or the params panel header |
+| Rename a node | Click its title on the card |
 | Choose what the preview shows | Click the shader's output port, the **Target** dropdown, or **Graph → Connect Selected to Output** |
 | Clear the preview | Click the Output node's input port, or **Graph → Disconnect Output** |
-| Attach a Uniform node | Click its **params** port; it feeds the selected shader |
-| Detach a Uniform node | Click the shader's **params** input port |
-| Add or drop a param | **+ Param** in the params panel, or the **×** on its row |
+| Attach a Uniform node | Click any of its ports; it feeds the selected shader |
+| Detach a Uniform node | Click any of the shader's input ports |
+| Add or drop a param | **+** in the Uniform card's header, or the **×** on its row |
+| Rename a param | Click its name on the card |
+| Copy the `Params` declaration | **⋯** on the Uniform card |
 | Delete a shader | The **×** on its card, or **Edit → Remove Selected Shader** |
 | Zoom the canvas | The −/+ controls, bottom right |
+| Reach a card past the pane | Scroll the Graph Canvas |
 | Restart the animation | **Run** |
 | Show or hide the preview | **Preview**, or the **×** on the pane |
 | New, open, save, quit | **File** in the toolbar |
