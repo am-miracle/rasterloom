@@ -1,6 +1,7 @@
 //! schedules preview renders and displays the last successful frame
 
 use std::{
+    collections::BTreeMap,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -12,7 +13,8 @@ use gpui::{
 };
 
 use crate::{
-    gpu::{Uniforms, preview_size},
+    gpu::{Pass, preview_size},
+    graph::{NodeId, Tangle},
     state::Scale,
 };
 
@@ -71,6 +73,32 @@ impl Workspace {
         }
     }
 
+    /// What the preview renders, in the order it renders them, published where
+    /// a running render can pick it up without the task being replaced.
+    pub(super) fn publish_passes(&self) -> Result<Vec<Pass>, Tangle> {
+        let order = self.project.passes()?;
+        let at: BTreeMap<_, _> = order
+            .iter()
+            .enumerate()
+            .map(|(index, shader)| (*shader, index))
+            .collect();
+        let passes: Vec<Pass> = order
+            .iter()
+            .map(|shader| Pass {
+                label: self.node_title(NodeId::Shader(*shader)),
+                source: self.project.source(*shader).unwrap_or_default().to_owned(),
+                params: self.project.params_for(*shader).to_vec(),
+                inputs: self
+                    .project
+                    .inputs(*shader)
+                    .map(|input| input.and_then(|shader| at.get(&shader).copied()))
+                    .collect(),
+            })
+            .collect();
+        self.preview_passes.replace(passes.clone());
+        Ok(passes)
+    }
+
     pub(super) fn queue_preview(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
         self.start_preview(Start::Debounced, window, cx);
     }
@@ -81,25 +109,29 @@ impl Workspace {
         window: &Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let connected = self.project.output().and_then(|id| {
-            // the running render reads these as it reads the pane size, so a
-            // slider does not have to replace the task that would publish
-            self.preview_params
-                .replace(self.project.params_for(id).to_vec());
-            Some(self.project.source(id)?.to_owned())
-        });
+        let connected = match self.publish_passes() {
+            Ok(passes) => passes,
+            // the canvas refuses to build one, so this is a file that held one
+            Err(tangle) => {
+                self.preview_task = None;
+                self.rendering = false;
+                self.diagnostic = Some(tangle.to_string());
+                cx.notify();
+                return;
+            }
+        };
         // hidden: still compile for the diagnostic, but render no frames
         if !self.panel.visible {
             self.frame_rate = None;
             self.rendering = false;
-            self.preview_task = connected.map(|source| {
+            self.preview_task = (!connected.is_empty()).then(|| {
                 let renderer = Arc::clone(&self.renderer);
                 cx.spawn_in(window, async move |workspace, cx| {
                     if start == Start::Debounced {
                         cx.background_executor().timer(DEBOUNCE).await;
                     }
                     let result = cx
-                        .background_spawn(async move { renderer.validate(&source) })
+                        .background_spawn(async move { renderer.validate(&connected) })
                         .await;
                     let _ = workspace.update(cx, |workspace, cx| {
                         workspace.diagnostic = result.err();
@@ -110,14 +142,14 @@ impl Workspace {
             cx.notify();
             return;
         }
-        let Some(source) = connected else {
+        if connected.is_empty() {
             return;
-        };
+        }
         self.rendering = true;
         let renderer = Arc::clone(&self.renderer);
         let clock = self.clock;
         let pane = Rc::clone(&self.preview_pane);
-        let live_params = Rc::clone(&self.preview_params);
+        let live = Rc::clone(&self.preview_passes);
         // replacing the task cancels the previous preview update
         self.preview_task = Some(cx.spawn_in(window, async move |workspace, cx| {
             if start == Start::Debounced {
@@ -127,20 +159,13 @@ impl Workspace {
             let mut deadline = Instant::now();
             let mut published: Option<Instant> = None;
             loop {
-                let source = source.clone();
-                let params = live_params.borrow().clone();
-                let drawn = params.clone();
+                let passes = live.borrow().clone();
+                let drawn = passes.clone();
                 let renderer = Arc::clone(&renderer);
                 let time = clock.elapsed().as_secs_f32();
                 let size = pane.get();
                 let result = cx
-                    .background_spawn(async move {
-                        let uniforms = Uniforms {
-                            time,
-                            params: &params,
-                        };
-                        renderer.render(&source, uniforms, size)
-                    })
+                    .background_spawn(async move { renderer.render(&passes, time, size) })
                     .await;
                 let animated = result.as_ref().is_ok_and(|preview| preview.animated);
                 let elapsed = result.as_ref().ok().map(|preview| preview.elapsed);
@@ -174,7 +199,7 @@ impl Workspace {
                 }
                 // a resize or a slider mid-render still owes one frame of what
                 // it changed to
-                if !animated && pane.get() == size && *live_params.borrow() == drawn {
+                if !animated && pane.get() == size && *live.borrow() == drawn {
                     let _ = workspace.update(cx, |workspace, _| workspace.rendering = false);
                     break;
                 }

@@ -8,7 +8,9 @@ use std::{
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-pub(super) const VERSION: u32 = 2;
+use super::topo::{self, Tangle};
+
+pub(super) const VERSION: u32 = 3;
 const GRADIENT: &str = r"@fragment
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let blue = vec3<f32>(0.18, 0.40, 0.95);
@@ -26,6 +28,13 @@ pub(crate) type Position = [f32; 2];
 
 // the Params block holds this many f32 slots, see ADR 0007
 pub(crate) const PARAMS_MAX: usize = 16;
+
+/// A shader reads the frames of other shaders on slots 1 through this one.
+pub(crate) const TEXTURES_MAX: u8 = 4;
+
+/// How many passes one preview may chain, so a graph cannot cost the preview
+/// an unbounded number of renders a frame.
+pub(crate) const PASSES_MAX: usize = 8;
 
 const OUTPUT_AT: Position = [360.0, 150.0];
 
@@ -84,7 +93,9 @@ impl<'de> Deserialize<'de> for NodeId {
 }
 
 /// One connection, named by where it arrives: `slot` numbers the inputs of
-/// `to`, and every node accepts one for now.
+/// `to`. Slot 0 is the one input the Output has and the `Params` block a
+/// shader reads; a shader's slots 1 through `TEXTURES_MAX` take the frames of
+/// other shaders.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Edge {
     from: NodeId,
@@ -212,14 +223,17 @@ impl Project {
             if !self.contains(from) || !self.contains(to) {
                 return Some(format!("{from} is connected to {to}, which is missing"));
             }
-            if !matches!(
-                (from, to),
-                (NodeId::Shader(_), NodeId::Output) | (NodeId::Uniform(_), NodeId::Shader(_))
-            ) {
-                return Some(format!("{from} cannot be connected to {to}"));
-            }
-            // texture inputs, and the slots to carry them, arrive with multipass
-            if slot != 0 {
+            let slots = match (from, to) {
+                (NodeId::Shader(_), NodeId::Output) | (NodeId::Uniform(_), NodeId::Shader(_)) => {
+                    0..=0
+                }
+                // a shader samples another's frame on one of its texture slots
+                (NodeId::Shader(source), NodeId::Shader(sink)) if source != sink => {
+                    1..=TEXTURES_MAX
+                }
+                _ => return Some(format!("{from} cannot be connected to {to}")),
+            };
+            if !slots.contains(&slot) {
                 return Some(format!("{to} has no input {slot}"));
             }
             if !sinks.insert(edge.sink()) {
@@ -229,6 +243,10 @@ impl Project {
             if matches!(from, NodeId::Uniform(_)) && !sources.insert(from) {
                 return Some(format!("{from} feeds more than one shader"));
             }
+        }
+        // an order to execute the passes in is the last thing a graph needs
+        if let Err(tangle) = topo::order(self) {
+            return Some(tangle.to_string());
         }
         None
     }
@@ -330,6 +348,60 @@ impl Project {
         self.set_edge((NodeId::Shader(shader), 0), from);
     }
 
+    /// The shader whose frame arrives on one of a shader's texture slots.
+    pub(crate) fn input(&self, shader: ShaderId, slot: u8) -> Option<ShaderId> {
+        match self.edge_into((NodeId::Shader(shader), slot)) {
+            Some(NodeId::Shader(id)) if slot != 0 => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Every texture slot of a shader, connected or not, in slot order.
+    pub(crate) fn inputs(&self, shader: ShaderId) -> impl Iterator<Item = Option<ShaderId>> + '_ {
+        (1..=TEXTURES_MAX).map(move |slot| self.input(shader, slot))
+    }
+
+    /// Feed one shader's frame into another's texture slot, or clear the slot.
+    ///
+    /// Refuses a slot a shader does not have, a shader reading itself, and a
+    /// connection that would leave the graph with no order to run in, so a
+    /// tangle cannot be built one click at a time.
+    pub(crate) fn set_input(&mut self, shader: ShaderId, slot: u8, from: Option<ShaderId>) -> bool {
+        if !(1..=TEXTURES_MAX).contains(&slot) || !self.shaders.contains_key(&shader) {
+            return false;
+        }
+        let source = match from {
+            Some(source) => {
+                if source == shader
+                    || !self.shaders.contains_key(&source)
+                    || topo::depends_on(self, source, shader)
+                {
+                    return false;
+                }
+                Some(NodeId::Shader(source))
+            }
+            None => None,
+        };
+        if self.input(shader, slot) == from {
+            return false;
+        }
+        self.set_edge((NodeId::Shader(shader), slot), source);
+        true
+    }
+
+    /// The shaders the preview renders, each one before whatever reads it.
+    /// Empty when nothing is connected to the Output.
+    pub(crate) fn passes(&self) -> Result<Vec<ShaderId>, Tangle> {
+        topo::order(self)
+    }
+
+    /// Build a connection `set_input` would refuse, the way a hand-written
+    /// file can, so the checks that catch one can be tested.
+    #[cfg(test)]
+    pub(super) fn force_input(&mut self, shader: ShaderId, slot: u8, from: ShaderId) {
+        self.set_edge((NodeId::Shader(shader), slot), Some(NodeId::Shader(from)));
+    }
+
     pub(crate) fn add_param(&mut self, uniform: UniformId) -> bool {
         let Some(block) = self.uniforms.get_mut(&uniform) else {
             return false;
@@ -410,8 +482,12 @@ impl Project {
         true
     }
 
-    pub(crate) fn connections(&self) -> impl Iterator<Item = (NodeId, NodeId)> + '_ {
-        self.edges.iter().map(|edge| (edge.from, edge.to))
+    /// Every connection, with the slot it arrives on, so the canvas can draw a
+    /// wire to the row the author sees it arrive on.
+    pub(crate) fn connections(&self) -> impl Iterator<Item = (NodeId, NodeId, u8)> + '_ {
+        self.edges
+            .iter()
+            .map(|edge| (edge.from, edge.to, edge.slot))
     }
 
     pub(crate) fn name(&self) -> Option<&str> {
@@ -649,6 +725,56 @@ mod tests {
             slot: 0,
         });
         assert!(doubled.problem().is_some(), "binding 1 holds one block");
+    }
+
+    #[test]
+    fn a_texture_input_only_lands_on_a_slot_a_shader_has() {
+        let mut project = Project::new();
+        let second = project.add_shader().unwrap();
+        assert!(
+            project.set_input(second, 1, Some(1)),
+            "slot 1 takes a frame"
+        );
+        assert_eq!(project.input(second, 1), Some(1));
+        assert!(project.problem().is_none(), "{:?}", project.problem());
+
+        // slot 0 is the Params block, so a frame cannot arrive there
+        assert!(!project.set_input(second, 0, Some(1)));
+        assert!(!project.set_input(second, TEXTURES_MAX + 1, Some(1)));
+        for slot in [0, TEXTURES_MAX + 1] {
+            let mut forced = Project::new();
+            let sink = forced.add_shader().unwrap();
+            forced.force_input(sink, slot, 1);
+            assert!(forced.problem().is_some(), "slot {slot} is not an input");
+        }
+
+        let mut itself = Project::new();
+        itself.force_input(1, 1, 1);
+        assert!(itself.problem().is_some(), "a shader cannot read itself");
+    }
+
+    #[test]
+    fn clearing_a_texture_slot_leaves_the_others_alone() {
+        let mut project = Project::new();
+        let second = project.add_shader().unwrap();
+        let third = project.add_shader().unwrap();
+        assert!(project.set_input(third, 1, Some(1)));
+        assert!(project.set_input(third, 2, Some(second)));
+        assert!(project.set_input(third, 1, None));
+        assert_eq!(project.input(third, 1), None);
+        assert_eq!(project.input(third, 2), Some(second));
+        // and clearing a slot that is already empty is not a change
+        assert!(!project.set_input(third, 1, None));
+    }
+
+    #[test]
+    fn removing_a_shader_drops_the_frames_it_was_feeding() {
+        let mut project = Project::new();
+        let second = project.add_shader().unwrap();
+        assert!(project.set_input(second, 1, Some(1)));
+        project.remove_shader(1);
+        assert_eq!(project.input(second, 1), None);
+        assert!(project.problem().is_none(), "{:?}", project.problem());
     }
 
     #[test]

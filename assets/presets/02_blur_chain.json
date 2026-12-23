@@ -1,0 +1,60 @@
+{
+  "version": 3,
+  "name": "Multi-Pass Blur Chain",
+  "shaders": {
+    "1": "struct Globals {\n    time: f32,\n    _pad: f32,\n    resolution: vec2<f32>,\n};\n\n@group(0) @binding(0) var<uniform> globals: Globals;\n\n@fragment\nfn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n    let aspect = globals.resolution.x / max(globals.resolution.y, 1.0);\n    var centred = uv * 2.0 - 1.0;\n    centred.x *= aspect;\n\n    let rings = smoothstep(0.85, 0.95, abs(sin(length(centred) * 10.0 - globals.time * 2.5)));\n    let color = mix(vec3<f32>(0.04, 0.05, 0.1), vec3<f32>(0.1, 0.9, 1.0), rings);\n    return vec4<f32>(color, 1.0);\n}\n",
+    "2": "struct Globals {\n    time: f32,\n    _pad: f32,\n    resolution: vec2<f32>,\n};\n\nstruct Params {\n    radius: f32,\n    _pad1: f32,\n    _pad2: f32,\n    _pad3: f32,\n};\n\n@group(0) @binding(0) var<uniform> globals: Globals;\n@group(0) @binding(1) var<uniform> params: Params;\n@group(1) @binding(0) var frame_sampler: sampler;\n@group(1) @binding(1) var input1: texture_2d<f32>;\n\n@fragment\nfn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n    let texel = params.radius / max(globals.resolution, vec2<f32>(1.0));\n    var sum = vec4<f32>(0.0);\n\n    for (var x = -1; x <= 1; x = x + 1) {\n        for (var y = -1; y <= 1; y = y + 1) {\n            let offset = vec2<f32>(f32(x), f32(y)) * texel;\n            let at = clamp(uv + offset, vec2<f32>(0.0), vec2<f32>(1.0));\n            sum += textureSample(input1, frame_sampler, at);\n        }\n    }\n    return sum / 9.0;\n}\n"
+  },
+  "uniforms": {
+    "1": {
+      "params": [
+        {
+          "name": "radius",
+          "value": 4.0,
+          "min": 0.0,
+          "max": 16.0
+        }
+      ]
+    }
+  },
+  "edges": [
+    {
+      "from": "uniform:1",
+      "to": "shader:2",
+      "slot": 0
+    },
+    {
+      "from": "shader:1",
+      "to": "shader:2",
+      "slot": 1
+    },
+    {
+      "from": "shader:2",
+      "to": "output",
+      "slot": 0
+    }
+  ],
+  "positions": {
+    "shader:1": [
+      80.0,
+      120.0
+    ],
+    "shader:2": [
+      420.0,
+      120.0
+    ],
+    "uniform:1": [
+      340.0,
+      320.0
+    ],
+    "output": [
+      760.0,
+      140.0
+    ]
+  },
+  "titles": {
+    "shader:1": "Pass 1: Neon Rings",
+    "shader:2": "Pass 2: Box Blur",
+    "uniform:1": "Blur Radius"
+  }
+}

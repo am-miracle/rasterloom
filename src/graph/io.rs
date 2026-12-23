@@ -104,7 +104,24 @@ mod tests {
     fn a_version_1_project_still_has_to_connect_a_shader_that_exists() {
         let dangling = Project::parse(r#"{ "version": 1, "shaders": { "1": "" }, "output": 2 }"#);
         assert!(dangling.is_err());
-        assert!(Project::parse(r#"{ "version": 3, "shaders": {} }"#).is_err());
+        // and a file from a newer build says so rather than losing what it holds
+        let newer = format!(r#"{{ "version": {}, "shaders": {{}} }}"#, VERSION + 1);
+        assert!(Project::parse(&newer).is_err());
+    }
+
+    // version 3 only added slots a version 2 file never used
+    #[test]
+    fn a_version_2_project_opens_as_it_was_written() {
+        let project = Project::parse(
+            r#"{
+                "version": 2,
+                "shaders": { "1": "@fragment\nfn fs_main() {}\n" },
+                "edges": [{ "from": "shader:1", "to": "output" }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(project.output(), Some(1));
+        assert_eq!(project.passes(), Ok(vec![1]));
     }
 
     #[test]
@@ -117,5 +134,23 @@ mod tests {
             Some("Plasma Controls"),
             "a preset names its cards"
         );
+    }
+
+    #[test]
+    fn the_blur_preset_chains_two_passes() {
+        let preset = include_str!("../../assets/presets/02_blur_chain.json");
+        let project = Project::parse(preset).unwrap();
+        assert_eq!(project.name(), Some("Multi-Pass Blur Chain"));
+        assert_eq!(project.passes(), Ok(vec![1, 2]), "the rings render first");
+        assert_eq!(project.input(2, 1), Some(1), "the blur reads slot 1");
+        assert_eq!(project.attached(2), Some(1), "the radius feeds the blur");
+        assert_eq!(project.params_for(2).len(), 1);
+
+        // and it is written back exactly as it is bundled, so loading a preset
+        // and saving it is not an edit
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("graph.json");
+        project.save(&path).unwrap();
+        assert_eq!(Project::open(&path).unwrap(), project);
     }
 }

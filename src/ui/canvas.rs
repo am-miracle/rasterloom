@@ -1,6 +1,6 @@
 //! the node graph: draggable cards, their ports and the zoom controls
 
-use std::{rc::Rc, sync::Arc};
+use std::{ops::RangeInclusive, rc::Rc, sync::Arc};
 
 use gpui::{
     Bounds, Context, Div, FontWeight, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point,
@@ -11,8 +11,8 @@ use gpui::ClipboardItem;
 use gpui_component::{input::Input, slider::Slider};
 
 use crate::{
-    gpu::params_declaration,
-    graph::{NodeId, PARAMS_MAX, Position, ShaderId, UniformId},
+    gpu::{INPUT_PREFIX, inputs_declaration, params_declaration},
+    graph::{NodeId, PARAMS_MAX, Position, ShaderId, TEXTURES_MAX, UniformId},
     state::Rename,
 };
 
@@ -59,6 +59,19 @@ enum Wired {
     Idle,
 }
 
+/// What a port connects, which is what a click on it acts on. A card's rows
+/// move as its params come and go, so a port's meaning travels with it rather
+/// than being read back off its row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Link {
+    /// The `Params` block a shader reads, and the port a Uniform sends it from.
+    Params,
+    /// A frame arriving on one of a shader's texture slots.
+    Texture(u8),
+    /// A rendered frame leaving a shader, or arriving at the Output.
+    Image,
+}
+
 impl Port {
     /// An element id that no other port on the card shares: GPUI tracks a
     /// pending click by id, and a sibling's mouse-up would clear it.
@@ -88,6 +101,13 @@ const IMAGE_IN: Port = Port {
     side: Side::In,
     row: 0,
 };
+
+/// The texture slots a shader's card shows, given the highest one already
+/// carrying a frame: the ones in use, and the next free one to drop another
+/// into, so a card grows a row at a time rather than always showing four.
+fn offered_slots(taken: u8) -> RangeInclusive<u8> {
+    1..=taken.saturating_add(1).min(TEXTURES_MAX)
+}
 
 /// A row count as a length, for cards that hold at most `PARAMS_MAX` of them.
 fn rows(count: usize) -> f32 {
@@ -258,73 +278,215 @@ impl Workspace {
             self.selection = None;
             self.renaming = None;
         }
+        if self.armed.is_some_and(|(held, _)| held == node) {
+            self.armed = None;
+        }
     }
 
     /// Clicking either end of a port — its dot or its label — wires it.
-    fn wire_port(
+    ///
+    /// A shader can read several frames, so which port a wire arrives on has
+    /// to be said rather than assumed: the first click arms a port, the second
+    /// connects the two. Clicking a connected port with nothing armed takes
+    /// that connection away instead, which is how a wire is removed.
+    fn click_port(
         &mut self,
         node: NodeId,
-        side: Side,
+        link: Link,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        match (node, side) {
-            (NodeId::Shader(shader), Side::In) => self.wire_uniform(shader, None, window, cx),
-            (NodeId::Shader(shader), Side::Out) => self.wire_output(Some(shader), window, cx),
-            // a uniform feeds the shader the editor is on
-            (NodeId::Uniform(uniform), _) => {
-                if let Some(shader) = self.selected() {
-                    self.wire_uniform(shader, Some(uniform), window, cx);
+        if self.file_busy {
+            return;
+        }
+        self.file_error = None;
+        match self.armed.take() {
+            Some(armed) if armed == (node, link) => {}
+            Some((held, from)) => {
+                if !self.wire(held, from, node, link, window, cx) {
+                    // nothing joins those two, so take the click as a new start
+                    self.armed = Some((node, link));
                 }
             }
-            (NodeId::Output, _) => self.wire_output(None, window, cx),
+            None => match self.connected(node, link) {
+                Some(_) => self.unwire(node, link, window, cx),
+                None => self.armed = Some((node, link)),
+            },
         }
+        cx.notify();
     }
 
-    /// Every port on a card, with the name beside it. A Uniform node shows one
-    /// per param, and the shader it feeds shows the same names coming in: the
-    /// block arrives as one connection, and this is what it carries.
-    fn ports(&self, node: NodeId) -> Vec<(Port, String)> {
-        let named = |uniform: Option<UniformId>| {
-            let names: Vec<String> = uniform
-                .map(|uniform| {
-                    self.project
-                        .params(uniform)
-                        .iter()
-                        .map(|param| param.name.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            if names.is_empty() {
-                vec!["params".to_owned()]
-            } else {
-                names
+    /// Connect two ports, whichever order they were clicked in. Returns
+    /// whether the pair is one the graph can hold at all.
+    fn wire(
+        &mut self,
+        one: NodeId,
+        from: Link,
+        other: NodeId,
+        to: Link,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        // the frame leaves a shader, so that end is the source either way
+        let ends = [(one, from, other, to), (other, to, one, from)];
+        for (source, out, sink, into) in ends {
+            match (source, out, sink, into) {
+                (NodeId::Shader(shader), Link::Image, NodeId::Output, _) => {
+                    self.wire_output(Some(shader), window, cx);
+                    return true;
+                }
+                (
+                    NodeId::Shader(shader),
+                    Link::Image,
+                    NodeId::Shader(sink),
+                    Link::Texture(slot),
+                ) => {
+                    if self.project.set_input(sink, slot, Some(shader)) {
+                        self.graph_changed(window, cx);
+                    } else {
+                        self.file_error =
+                            Some("That would leave a shader reading its own frame back.".into());
+                    }
+                    return true;
+                }
+                (NodeId::Uniform(uniform), _, NodeId::Shader(shader), Link::Params) => {
+                    self.wire_uniform(shader, Some(uniform), window, cx);
+                    return true;
+                }
+                _ => {}
             }
-        };
-        match node {
-            NodeId::Shader(shader) => named(self.project.attached(shader))
-                .into_iter()
-                .enumerate()
-                .map(|(row, name)| (Port::at(Side::In, row), name))
-                .chain([(IMAGE_OUT, "color (Texture2D)".to_owned())])
-                .collect(),
-            NodeId::Uniform(uniform) => named(Some(uniform))
-                .into_iter()
-                .enumerate()
-                .map(|(row, name)| (Port::at(Side::Out, row), name))
-                .collect(),
-            NodeId::Output => vec![(IMAGE_IN, "image".to_owned())],
+        }
+        false
+    }
+
+    fn unwire(
+        &mut self,
+        node: NodeId,
+        link: Link,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match (node, link) {
+            (NodeId::Shader(shader), Link::Params) => self.wire_uniform(shader, None, window, cx),
+            (NodeId::Shader(shader), Link::Texture(slot)) => {
+                if self.project.set_input(shader, slot, None) {
+                    self.graph_changed(window, cx);
+                }
+            }
+            (NodeId::Shader(_) | NodeId::Output, _) => self.wire_output(None, window, cx),
+            (NodeId::Uniform(uniform), _) => {
+                if let Some(shader) = self.project.uniform_target(uniform) {
+                    self.wire_uniform(shader, None, window, cx);
+                }
+            }
         }
     }
 
-    fn port_state(&self, node: NodeId, port: Port) -> Wired {
-        let live = match (node, port.side) {
-            (NodeId::Shader(shader), Side::In) => self.project.attached(shader).is_some(),
-            (NodeId::Shader(shader), Side::Out) => self.project.output() == Some(shader),
-            (NodeId::Uniform(uniform), _) => self.project.uniform_target(uniform).is_some(),
-            (NodeId::Output, _) => self.project.output().is_some(),
-        };
-        if live { Wired::Live } else { Wired::Idle }
+    /// A rewired graph renders a different chain, so the preview starts over.
+    fn graph_changed(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.clear_preview(window, cx);
+        self.queue_preview(window, cx);
+        cx.notify();
+    }
+
+    /// The names a Uniform node's block carries, which is what both it and the
+    /// shader it feeds label their ports with: the block arrives as one
+    /// connection, and these are what it holds.
+    fn block_names(&self, uniform: Option<UniformId>) -> Vec<String> {
+        let names: Vec<String> = uniform
+            .map(|uniform| {
+                self.project
+                    .params(uniform)
+                    .iter()
+                    .map(|param| param.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if names.is_empty() {
+            vec!["params".to_owned()]
+        } else {
+            names
+        }
+    }
+
+    /// The texture slots a shader's card offers: the ones carrying a frame,
+    /// and the next free one to drop another into.
+    fn open_slots(&self, shader: ShaderId) -> RangeInclusive<u8> {
+        offered_slots(
+            (1..=TEXTURES_MAX)
+                .rfind(|slot| self.project.input(shader, *slot).is_some())
+                .unwrap_or(0),
+        )
+    }
+
+    /// Every port on a card: where it sits, what it connects, and the name
+    /// beside it.
+    fn ports(&self, node: NodeId) -> Vec<(Port, Link, String)> {
+        match node {
+            NodeId::Shader(shader) => {
+                let params = self.block_names(self.project.attached(shader));
+                let taken = params.len();
+                params
+                    .into_iter()
+                    .enumerate()
+                    .map(|(row, name)| (Port::at(Side::In, row), Link::Params, name))
+                    .chain(self.open_slots(shader).enumerate().map(|(index, slot)| {
+                        (
+                            Port::at(Side::In, taken + index),
+                            Link::Texture(slot),
+                            format!("{INPUT_PREFIX}{slot}"),
+                        )
+                    }))
+                    .chain([(IMAGE_OUT, Link::Image, "color (Texture2D)".to_owned())])
+                    .collect()
+            }
+            NodeId::Uniform(uniform) => self
+                .block_names(Some(uniform))
+                .into_iter()
+                .enumerate()
+                .map(|(row, name)| (Port::at(Side::Out, row), Link::Params, name))
+                .collect(),
+            NodeId::Output => vec![(IMAGE_IN, Link::Image, "image".to_owned())],
+        }
+    }
+
+    /// Where a card shows what a link connects, so a wire can be aimed at the
+    /// row the author sees it arrive on.
+    fn port_of(&self, node: NodeId, link: Link) -> Option<Port> {
+        self.ports(node)
+            .into_iter()
+            .find(|(_, at, _)| *at == link)
+            .map(|(port, _, _)| port)
+    }
+
+    /// What a port is already connected to, which is what a click on it can
+    /// take away.
+    fn connected(&self, node: NodeId, link: Link) -> Option<NodeId> {
+        match (node, link) {
+            (NodeId::Shader(shader), Link::Params) => {
+                self.project.attached(shader).map(NodeId::Uniform)
+            }
+            (NodeId::Shader(shader), Link::Texture(slot)) => {
+                self.project.input(shader, slot).map(NodeId::Shader)
+            }
+            (NodeId::Shader(shader), Link::Image) => self
+                .project
+                .output()
+                .filter(|output| *output == shader)
+                .map(|_| NodeId::Output),
+            (NodeId::Uniform(uniform), _) => {
+                self.project.uniform_target(uniform).map(NodeId::Shader)
+            }
+            (NodeId::Output, _) => self.project.output().map(NodeId::Shader),
+        }
+    }
+
+    fn port_state(&self, node: NodeId, link: Link) -> Wired {
+        if self.connected(node, link).is_some() {
+            Wired::Live
+        } else {
+            Wired::Idle
+        }
     }
 
     fn start_drag(&mut self, node: NodeId, mouse: Point<Pixels>, cx: &mut Context<'_, Self>) {
@@ -386,11 +548,14 @@ impl Workspace {
         match node {
             NodeId::Output => 1,
             NodeId::Uniform(uniform) => self.project.params(uniform).len(),
-            NodeId::Shader(shader) => self
-                .project
-                .attached(shader)
-                .map_or(0, |uniform| self.project.params(uniform).len())
-                .max(1),
+            NodeId::Shader(shader) => {
+                let params = self
+                    .project
+                    .attached(shader)
+                    .map_or(0, |uniform| self.project.params(uniform).len())
+                    .max(1);
+                params + self.open_slots(shader).count()
+            }
         }
     }
 
@@ -423,7 +588,7 @@ impl Workspace {
             .children(
                 self.ports(node)
                     .into_iter()
-                    .map(|(port, _)| self.port_dot(node, port, cx)),
+                    .map(|(port, link, _)| self.port_dot(node, port, link, cx)),
             )
             .child(
                 div()
@@ -530,7 +695,7 @@ impl Workspace {
                 NodeId::Shader(_) | NodeId::Output => None,
             })
             .children(match node {
-                NodeId::Uniform(_) => Some(
+                NodeId::Uniform(_) | NodeId::Shader(_) => Some(
                     action("ellipsis", format!("menu-{node}"), MUTED).on_click(cx.listener(
                         move |view, _, _, cx| {
                             view.card_menu = (view.card_menu != Some(node)).then_some(node);
@@ -538,7 +703,7 @@ impl Workspace {
                         },
                     )),
                 ),
-                NodeId::Shader(_) | NodeId::Output => None,
+                NodeId::Output => None,
             })
             .children(match node {
                 NodeId::Output => None,
@@ -554,16 +719,30 @@ impl Workspace {
             })
     }
 
-    /// The card's own menu: where the params block is copied from, since it is
-    /// pasted into a shader rather than read off the card.
+    /// What a card's menu offers: the declaration the shader needs in order to
+    /// read what arrives on this card's connections, since it is pasted into
+    /// WGSL rather than read off the card.
+    fn card_copies(&self, node: NodeId) -> (&'static str, Option<String>) {
+        match node {
+            NodeId::Uniform(uniform) => (
+                "Copy params block",
+                params_declaration(self.project.params(uniform)),
+            ),
+            NodeId::Shader(shader) => {
+                let slots: Vec<u8> = (1..=TEXTURES_MAX)
+                    .filter(|slot| self.project.input(shader, *slot).is_some())
+                    .collect();
+                ("Copy frame bindings", inputs_declaration(&slots))
+            }
+            NodeId::Output => ("", None),
+        }
+    }
+
     fn card_menu(&self, node: NodeId, cx: &mut Context<'_, Self>) -> Option<gpui::AnyElement> {
-        let NodeId::Uniform(uniform) = node else {
-            return None;
-        };
         if self.card_menu != Some(node) {
             return None;
         }
-        let declaration = params_declaration(self.project.params(uniform));
+        let (label, declaration) = self.card_copies(node);
         Some(
             div()
                 .on_mouse_down_out(cx.listener(|view, _: &gpui::MouseDownEvent, _, cx| {
@@ -585,13 +764,13 @@ impl Workspace {
                         .text_size(px(SMALL_SIZE))
                         .child(match declaration {
                             Some(wgsl) => div()
-                                .id("copy-params")
+                                .id("copy-declaration")
                                 .rounded_sm()
                                 .px_2()
                                 .py_1()
                                 .cursor_pointer()
                                 .hover(|style| style.bg(rgb(BORDER)))
-                                .child("Copy params block")
+                                .child(label)
                                 // mouse down, so dismissal cannot beat the
                                 // click, as in the toolbar menus
                                 .on_mouse_down(
@@ -609,7 +788,7 @@ impl Workspace {
                                 .px_2()
                                 .py_1()
                                 .text_color(rgb(MUTED))
-                                .child("No params to copy yet")
+                                .child("Nothing to copy yet")
                                 .into_any_element(),
                         }),
                 ))
@@ -621,9 +800,11 @@ impl Workspace {
         &self,
         node: NodeId,
         port: Port,
+        link: Link,
         cx: &mut Context<'_, Self>,
     ) -> gpui::Stateful<Div> {
-        let live = self.port_state(node, port) == Wired::Live;
+        let live = self.port_state(node, link) == Wired::Live;
+        let armed = self.armed == Some((node, link));
         let offset = dot_offset(node, port, self.zoom);
         div()
             .id(SharedString::from(port.id("dot", node)))
@@ -633,11 +814,24 @@ impl Workspace {
             .size(px(DOT * self.zoom))
             .rounded_full()
             .border_1()
-            .border_color(rgb(if live { ACCENT } else { BORDER }))
-            .bg(rgb(if live { ACCENT } else { PANEL }))
+            // an armed port is the one a second click wires to
+            .border_color(rgb(if live || armed { ACCENT } else { BORDER }))
+            .bg(rgb(if live {
+                ACCENT
+            } else if armed {
+                TEXT
+            } else {
+                PANEL
+            }))
             .cursor_pointer()
+            // the canvas puts an armed port down on mouse down, so a port has
+            // to keep that click to itself for the second one to connect
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &gpui::MouseDownEvent, _, cx| cx.stop_propagation()),
+            )
             .on_click(cx.listener(move |view, _, window, cx| {
-                view.wire_port(node, port.side, window, cx);
+                view.click_port(node, link, window, cx);
             }))
     }
 
@@ -645,10 +839,12 @@ impl Workspace {
         &self,
         node: NodeId,
         port: Port,
+        link: Link,
         label: String,
         cx: &mut Context<'_, Self>,
     ) -> gpui::Stateful<Div> {
-        let live = self.port_state(node, port) == Wired::Live;
+        let live = self.port_state(node, link) == Wired::Live;
+        let armed = self.armed == Some((node, link));
         div()
             .id(SharedString::from(port.id("port", node)))
             .flex()
@@ -657,10 +853,14 @@ impl Workspace {
             .truncate()
             .cursor_pointer()
             .when(port.side == Side::Out, gpui::Styled::justify_end)
-            .text_color(rgb(if live { TEXT } else { MUTED }))
+            .text_color(rgb(if live || armed { TEXT } else { MUTED }))
             .child(label)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &gpui::MouseDownEvent, _, cx| cx.stop_propagation()),
+            )
             .on_click(cx.listener(move |view, _, window, cx| {
-                view.wire_port(node, port.side, window, cx);
+                view.click_port(node, link, window, cx);
             }))
     }
 
@@ -688,17 +888,22 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .children(
-                                ports.iter().filter(|(port, _)| port.side == Side::In).map(
-                                    |(port, name)| self.port_row(node, *port, name.clone(), cx),
-                                ),
+                                ports
+                                    .iter()
+                                    .filter(|(port, _, _)| port.side == Side::In)
+                                    .map(|(port, link, name)| {
+                                        self.port_row(node, *port, *link, name.clone(), cx)
+                                    }),
                             ),
                     )
                     .child(
                         div().flex().flex_col().gap(px(ROW_GAP * zoom)).children(
                             ports
                                 .iter()
-                                .filter(|(port, _)| port.side == Side::Out)
-                                .map(|(port, name)| self.port_row(node, *port, name.clone(), cx)),
+                                .filter(|(port, _, _)| port.side == Side::Out)
+                                .map(|(port, link, name)| {
+                                    self.port_row(node, *port, *link, name.clone(), cx)
+                                }),
                         ),
                     ),
             ),
@@ -707,7 +912,7 @@ impl Workspace {
             NodeId::Uniform(uniform) if self.project.params(uniform).is_empty() => body.children(
                 ports
                     .into_iter()
-                    .map(|(port, name)| self.port_row(node, port, name, cx)),
+                    .map(|(port, link, name)| self.port_row(node, port, link, name, cx)),
             ),
             NodeId::Uniform(uniform) => body.children(
                 (0..self.project.params(uniform).len())
@@ -722,6 +927,7 @@ impl Workspace {
                     .child(div().flex_1().min_w_0().child(self.port_row(
                         node,
                         IMAGE_IN,
+                        Link::Image,
                         "image".to_owned(),
                         cx,
                     )))
@@ -924,9 +1130,10 @@ impl Workspace {
             })
     }
 
-    pub(super) fn graph(&self, cx: &mut Context<'_, Self>) -> Div {
+    /// Both ends of every wire the graph shows, in canvas space.
+    fn wires(&self) -> Vec<(Point<f32>, Point<f32>)> {
         let mut wires: Vec<(Point<f32>, Point<f32>)> = Vec::new();
-        for (from, to) in self.project.connections() {
+        for (from, to, slot) in self.project.connections() {
             let out = self.project.position(from);
             let into = self.project.position(to);
             // a Params block shows a wire per param, so the names on one card
@@ -936,13 +1143,13 @@ impl Workspace {
                 _ => 1,
             };
             for row in 0..rows {
-                let leaves = match from {
-                    NodeId::Uniform(_) => Port::at(Side::Out, row),
-                    _ => IMAGE_OUT,
-                };
-                let arrives = match from {
-                    NodeId::Uniform(_) => Port::at(Side::In, row),
-                    _ => IMAGE_IN,
+                let (leaves, arrives) = match from {
+                    NodeId::Uniform(_) => (Port::at(Side::Out, row), Port::at(Side::In, row)),
+                    // a frame arrives on the row its slot is shown on
+                    _ => (
+                        IMAGE_OUT,
+                        self.port_of(to, Link::Texture(slot)).unwrap_or(IMAGE_IN),
+                    ),
                 };
                 wires.push((
                     port_anchor(from, out, leaves, self.zoom),
@@ -950,6 +1157,11 @@ impl Workspace {
                 ));
             }
         }
+        wires
+    }
+
+    pub(super) fn graph(&self, cx: &mut Context<'_, Self>) -> Div {
+        let wires = self.wires();
         let origin = Rc::clone(&self.canvas_origin);
         let nodes: Vec<_> = self
             .project
@@ -991,6 +1203,16 @@ impl Workspace {
                                 }
                             }),
                         )
+                        // a click on the graph itself, rather than on a port,
+                        // is how an armed port is put back down
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, _: &gpui::MouseDownEvent, _, cx| {
+                                if view.armed.take().is_some() {
+                                    cx.notify();
+                                }
+                            }),
+                        )
                         .child(
                             div()
                                 .relative()
@@ -1022,6 +1244,21 @@ impl Workspace {
                         ),
                 )
                 // the controls stay put while the graph scrolls under them
+                .children(self.armed.map(|_| {
+                    div()
+                        .absolute()
+                        .top_3()
+                        .left_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(ACCENT))
+                        .bg(rgb(PANEL))
+                        .px_2()
+                        .py_1()
+                        .text_size(px(SMALL_SIZE))
+                        .text_color(rgb(MUTED))
+                        .child("Click a port to connect, or the graph to cancel")
+                }))
                 .child(div().absolute().top_3().right_3().child(self.add_node(cx)))
                 .child(self.zoom_controls(cx)),
         )
@@ -1043,6 +1280,22 @@ mod tests {
                 let height = card_height(node, count);
                 assert!(height >= bottom, "{node} with {count}: {height} < {bottom}");
             }
+        }
+    }
+
+    #[test]
+    fn a_card_offers_the_slots_in_use_and_the_next_one() {
+        assert_eq!(offered_slots(0).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(offered_slots(1).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            offered_slots(TEXTURES_MAX).count(),
+            usize::from(TEXTURES_MAX),
+            "a full card offers no further slot"
+        );
+        for taken in 0..=TEXTURES_MAX {
+            let offered: Vec<u8> = offered_slots(taken).collect();
+            assert!(offered.contains(&taken.max(1)), "{taken}: {offered:?}");
+            assert!(offered.iter().all(|slot| (1..=TEXTURES_MAX).contains(slot)));
         }
     }
 
