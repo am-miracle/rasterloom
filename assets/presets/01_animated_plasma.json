@@ -1,7 +1,55 @@
 {
-  "version": 1,
+  "version": 2,
+  "name": "Animated Plasma",
   "shaders": {
-    "1": "// Sine-wave plasma driven by the Globals clock.\nstruct Globals {\n    time: f32,\n    _pad: f32,\n    resolution: vec2<f32>,\n};\n\n@group(0) @binding(0) var<uniform> globals: Globals;\n\nconst SCALE: f32 = 6.0;\nconst SPEED: f32 = 1.5;\nconst PI: f32 = 3.14159265;\n\n@fragment\nfn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n    let p = uv * SCALE;\n    let t = globals.time * SPEED;\n\n    var v = sin(p.x + t);\n    v += sin(p.y + t);\n    v += sin(p.x + p.y + t);\n\n    let cx = p.x + 0.5 * sin(t * 0.5);\n    let cy = p.y + 0.5 * cos(t * 0.33);\n    v += sin(sqrt(cx * cx + cy * cy + 1.0) + t);\n\n    let r = 0.5 + 0.5 * sin(v * PI);\n    let g = 0.5 + 0.5 * sin(v * PI + 2.094);\n    let b = 0.5 + 0.5 * sin(v * PI + 4.188);\n    return vec4<f32>(r, g, b, 1.0);\n}\n"
+    "1": "// Sine-wave plasma, with speed and scale on the Uniform node's sliders.\nstruct Globals {\n    time: f32,\n    _pad: f32,\n    resolution: vec2<f32>,\n};\n\nstruct Params {\n    speed: f32,\n    scale: f32,\n    _pad2: f32,\n    _pad3: f32,\n};\n\n@group(0) @binding(0) var<uniform> globals: Globals;\n@group(0) @binding(1) var<uniform> params: Params;\n\nconst PI: f32 = 3.14159265;\n\n@fragment\nfn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n    let p = uv * params.scale;\n    let t = globals.time * params.speed;\n\n    var v = sin(p.x + t);\n    v += sin(p.y + t);\n    v += sin(p.x + p.y + t);\n\n    let cx = p.x + 0.5 * sin(t * 0.5);\n    let cy = p.y + 0.5 * cos(t * 0.33);\n    v += sin(sqrt(cx * cx + cy * cy + 1.0) + t);\n\n    let r = 0.5 + 0.5 * sin(v * PI);\n    let g = 0.5 + 0.5 * sin(v * PI + 2.094);\n    let b = 0.5 + 0.5 * sin(v * PI + 4.188);\n    return vec4<f32>(r, g, b, 1.0);\n}\n"
   },
-  "output": 1
+  "uniforms": {
+    "1": {
+      "params": [
+        {
+          "name": "speed",
+          "value": 1.5,
+          "min": 0.1,
+          "max": 5.0
+        },
+        {
+          "name": "scale",
+          "value": 6.0,
+          "min": 1.0,
+          "max": 20.0
+        }
+      ]
+    }
+  },
+  "edges": [
+    {
+      "from": "uniform:1",
+      "to": "shader:1",
+      "slot": 0
+    },
+    {
+      "from": "shader:1",
+      "to": "output",
+      "slot": 0
+    }
+  ],
+  "positions": {
+    "shader:1": [
+      230.0,
+      60.0
+    ],
+    "uniform:1": [
+      24.0,
+      230.0
+    ],
+    "output": [
+      430.0,
+      70.0
+    ]
+  },
+  "titles": {
+    "shader:1": "Plasma Generator",
+    "uniform:1": "Plasma Controls"
+  }
 }

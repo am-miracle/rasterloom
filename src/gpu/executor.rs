@@ -11,8 +11,10 @@ use wgpu::{
     TexelCopyBufferLayout, TextureFormat, TextureViewDescriptor,
 };
 
+use crate::graph::{PARAMS_MAX, Param};
+
 use super::{
-    compiler::{GLOBALS_BYTES, GLOBALS_SIZE},
+    compiler::{GLOBALS_BYTES, GLOBALS_SIZE, PARAMS_BYTES, PARAMS_SIZE},
     context::{Gpu, Targets},
 };
 
@@ -22,6 +24,13 @@ pub(crate) const PREVIEW_FORMAT: &str = "Bgra8Unorm";
 const ROW_ALIGN: u32 = 256;
 const SIZE_RANGE: [u32; 2] = [64, 2048];
 pub(crate) const DEFAULT_SIZE: (u32, u32) = (512, 320);
+
+/// What the preview feeds a shader's uniform blocks for one frame.
+#[derive(Clone, Copy)]
+pub(crate) struct Uniforms<'params> {
+    pub(crate) time: f32,
+    pub(crate) params: &'params [Param],
+}
 
 pub(crate) struct Preview {
     pub image: RenderImage,
@@ -49,7 +58,7 @@ impl PreviewRenderer {
     pub(crate) fn render(
         &self,
         source: &str,
-        time: f32,
+        uniforms: Uniforms<'_>,
         size: (u32, u32),
     ) -> Result<Preview, String> {
         let gpu = self
@@ -58,7 +67,7 @@ impl PreviewRenderer {
             .as_ref()
             .map_err(Clone::clone)?;
         let started = std::time::Instant::now();
-        let mut preview = render(gpu, source, time, preview_size(size.0, size.1))?;
+        let mut preview = render(gpu, source, uniforms, preview_size(size.0, size.1))?;
         preview.elapsed = started.elapsed();
         Ok(preview)
     }
@@ -93,6 +102,17 @@ fn globals(time: f32, size: (u32, u32)) -> [u8; GLOBALS_BYTES] {
     bytes[..4].copy_from_slice(&time.to_ne_bytes());
     bytes[8..12].copy_from_slice(&(size.0 as f32).to_ne_bytes());
     bytes[12..].copy_from_slice(&(size.1 as f32).to_ne_bytes());
+    bytes
+}
+
+// slot order is the order the inspector declares the struct in, and a shader
+// reading fewer slots than the block carries is still valid
+fn params(params: &[Param]) -> [u8; PARAMS_BYTES] {
+    let mut bytes = [0; PARAMS_BYTES];
+    for (slot, param) in params.iter().take(PARAMS_MAX).enumerate() {
+        let at = slot * 4;
+        bytes[at..at + 4].copy_from_slice(&param.value.to_ne_bytes());
+    }
     bytes
 }
 
@@ -146,7 +166,7 @@ fn read_back(
 fn render(
     gpu: &Gpu,
     source: &str,
-    time: f32,
+    uniforms: Uniforms<'_>,
     (width, height): (u32, u32),
 ) -> Result<Preview, String> {
     let device = &gpu.device;
@@ -155,21 +175,33 @@ fn render(
     let padded_row = row_bytes.div_ceil(ROW_ALIGN) * ROW_ALIGN;
     let readback_bytes = padded_row * height;
 
-    let uniforms = device.create_buffer(&BufferDescriptor {
-        label: Some("Rasterloom globals"),
-        size: GLOBALS_SIZE,
-        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let block = |label, size| {
+        device.create_buffer(&BufferDescriptor {
+            label: Some(label),
+            size,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    };
+    let globals_block = block("Rasterloom globals", GLOBALS_SIZE);
+    let params_block = block("Rasterloom params", PARAMS_SIZE);
     gpu.queue
-        .write_buffer(&uniforms, 0, &globals(time, (width, height)));
+        .write_buffer(&globals_block, 0, &globals(uniforms.time, (width, height)));
+    gpu.queue
+        .write_buffer(&params_block, 0, &params(uniforms.params));
     let bindings = device.create_bind_group(&BindGroupDescriptor {
-        label: Some("Rasterloom globals"),
-        layout: gpu.compiler.globals(),
-        entries: &[BindGroupEntry {
-            binding: 0,
-            resource: uniforms.as_entire_binding(),
-        }],
+        label: Some("Rasterloom uniforms"),
+        layout: gpu.compiler.uniforms(),
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: globals_block.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: params_block.as_entire_binding(),
+            },
+        ],
     });
 
     let size = Extent3d {
@@ -240,7 +272,20 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::graph::Project;
+    use crate::{gpu::compiler::params_declaration, graph::Project};
+
+    fn at(time: f32) -> Uniforms<'static> {
+        Uniforms { time, params: &[] }
+    }
+
+    fn param(name: &str, value: f32) -> Param {
+        Param {
+            name: name.to_owned(),
+            value,
+            min: 0.0,
+            max: 1.0,
+        }
+    }
 
     #[test]
     #[ignore = "requires a native GPU adapter"]
@@ -248,7 +293,7 @@ mod tests {
         let project = Project::new();
         let source = project.source(project.output().unwrap()).unwrap();
         let renderer = PreviewRenderer::default();
-        let preview = renderer.render(source, 0.0, DEFAULT_SIZE).unwrap();
+        let preview = renderer.render(source, at(0.0), DEFAULT_SIZE).unwrap();
         assert!(!preview.animated, "the gradient does not bind Globals");
         let bytes = preview.image.as_bytes(0).unwrap();
         let first = &bytes[..4];
@@ -264,8 +309,12 @@ mod tests {
             "right edge should be amber"
         );
 
-        assert!(renderer.render("@fragment fn", 0.0, DEFAULT_SIZE).is_err());
-        assert!(renderer.render(source, 0.0, DEFAULT_SIZE).is_ok());
+        assert!(
+            renderer
+                .render("@fragment fn", at(0.0), DEFAULT_SIZE)
+                .is_err()
+        );
+        assert!(renderer.render(source, at(0.0), DEFAULT_SIZE).is_ok());
     }
 
     // overlapping renders used to share one pooled buffer
@@ -286,7 +335,7 @@ mod tests {
                     (0_u8..3)
                         .map(|frame| {
                             renderer
-                                .render(&source, f32::from(frame), DEFAULT_SIZE)
+                                .render(&source, at(f32::from(frame)), DEFAULT_SIZE)
                                 .map(|preview| preview.size)
                         })
                         .collect::<Vec<_>>()
@@ -308,7 +357,7 @@ mod tests {
         let project = Project::new();
         let source = project.source(project.output().unwrap()).unwrap();
         let preview = PreviewRenderer::default()
-            .render(source, 0.0, size)
+            .render(source, at(0.0), size)
             .unwrap();
         let bytes = preview.image.as_bytes(0).unwrap();
         assert_eq!(preview.size, size);
@@ -338,13 +387,73 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 }
 ";
         let renderer = PreviewRenderer::default();
-        let first = renderer.render(source, 0.0, DEFAULT_SIZE).unwrap();
+        let first = renderer.render(source, at(0.0), DEFAULT_SIZE).unwrap();
         assert!(first.animated);
-        let later = renderer.render(source, 1.5, DEFAULT_SIZE).unwrap();
+        let later = renderer.render(source, at(1.5), DEFAULT_SIZE).unwrap();
         assert_ne!(
             first.image.as_bytes(0).unwrap(),
             later.image.as_bytes(0).unwrap(),
             "advancing the clock should change the frame"
         );
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn the_bundled_preset_renders_against_its_own_params() {
+        let project =
+            Project::parse(include_str!("../../assets/presets/01_animated_plasma.json")).unwrap();
+        let shader = project.output().unwrap();
+        let params = project.params_for(shader);
+        assert_eq!(params.len(), 2, "the preset ships a Uniform node");
+        let uniforms = Uniforms { time: 0.4, params };
+        let preview = PreviewRenderer::default()
+            .render(project.source(shader).unwrap(), uniforms, DEFAULT_SIZE)
+            .unwrap();
+        assert!(preview.animated, "the preset binds Globals");
+    }
+
+    #[test]
+    fn a_params_block_carries_one_value_a_slot_and_zeroes_the_rest() {
+        let bytes = params(&[param("warp", 0.25), param("gain", -2.0)]);
+        assert_eq!(bytes[..4], 0.25_f32.to_ne_bytes());
+        assert_eq!(bytes[4..8], (-2.0_f32).to_ne_bytes());
+        assert!(bytes[8..].iter().all(|byte| *byte == 0));
+
+        let overfull: Vec<_> = (0..=PARAMS_MAX)
+            .map(|slot| param("p", 1.0 + f32::from(u8::try_from(slot).unwrap_or(0))))
+            .collect();
+        let bytes = params(&overfull);
+        assert_eq!(bytes.len(), PARAMS_BYTES, "the block has a fixed size");
+        assert_eq!(bytes[PARAMS_BYTES - 4..], 16.0_f32.to_ne_bytes());
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn a_shader_reads_the_params_it_was_given() {
+        let declaration = params_declaration(&[param("red", 1.0), param("green", 0.0)]).unwrap();
+        let source = format!(
+            "{declaration}
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
+    return vec4<f32>(params.red, params.green, 0.0, 1.0);
+}}
+"
+        );
+        let renderer = PreviewRenderer::default();
+        let frame = |red: f32| {
+            let params = [param("red", red), param("green", 1.0 - red)];
+            let uniforms = Uniforms {
+                time: 0.0,
+                params: &params,
+            };
+            let preview = renderer.render(&source, uniforms, DEFAULT_SIZE).unwrap();
+            assert!(!preview.animated, "binding 1 alone does not run the clock");
+            preview.image.as_bytes(0).unwrap().to_vec()
+        };
+        let red = frame(1.0);
+        let green = frame(0.0);
+        // gpui reads these bytes in bgra order
+        assert_eq!(red[..4], [0, 0, 255, 255], "params.red should fill it");
+        assert_eq!(green[..4], [0, 255, 0, 255]);
     }
 }

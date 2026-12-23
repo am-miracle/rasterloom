@@ -29,15 +29,19 @@ impl Workspace {
             .to_owned();
         // the shader nodes plus the single output node
         let nodes = self.project.shaders().count() + 1;
-        let document = self.path.as_deref().map_or_else(
-            || "Untitled".to_owned(),
-            |path| {
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned()
-            },
-        );
+        let file = self.path.as_deref().map(|path| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        });
+        // a preset arrives named but with no path of its own
+        let document = match (self.project.name(), file) {
+            (Some(name), Some(file)) => format!("{name} · {file}"),
+            (Some(name), None) => name.to_owned(),
+            (None, Some(file)) => file,
+            (None, None) => "Untitled".to_owned(),
+        };
 
         div()
             .flex()

@@ -24,18 +24,21 @@ impl Workspace {
             project,
             path: None,
             editor: None,
+            sliders: None,
             renderer: Arc::new(PreviewRenderer::default()),
             clock: Instant::now(),
             frame: None,
             frame_rate: None,
             rendering: false,
             preview_pane: Rc::new(Cell::new(DEFAULT_SIZE)),
+            preview_params: Rc::default(),
             preview_size: DEFAULT_SIZE,
             readback_bytes: 0,
             canvas_origin: Rc::default(),
             dragged: None,
             zoom: 1.0,
             menu: None,
+            add_menu: false,
             panel: PreviewPanel {
                 visible: true,
                 properties: true,
@@ -97,7 +100,7 @@ impl Render for Workspace {
                             resizable_panel()
                                 .size(px(480.0))
                                 .size_range(px(240.0)..px(1400.0))
-                                .child(self.editor()),
+                                .child(self.editor(cx)),
                         )
                         .when(self.panel.visible, |panes| {
                             panes.child(

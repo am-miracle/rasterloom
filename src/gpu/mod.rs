@@ -5,4 +5,5 @@ mod compiler;
 mod context;
 mod executor;
 
-pub(crate) use executor::{DEFAULT_SIZE, PREVIEW_FORMAT, PreviewRenderer, preview_size};
+pub(crate) use compiler::params_declaration;
+pub(crate) use executor::{DEFAULT_SIZE, PREVIEW_FORMAT, PreviewRenderer, Uniforms, preview_size};

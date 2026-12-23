@@ -24,6 +24,7 @@ impl Workspace {
             ],
             Menu::Edit => vec![
                 ("Add Fragment Shader", Action::AddShader),
+                ("Add Uniform Node", Action::AddUniform),
                 ("Remove Selected Shader", Action::RemoveShader(selected)),
             ],
             Menu::Graph => vec![
@@ -40,6 +41,7 @@ impl Workspace {
         match action {
             Action::File(file) => self.file_action(file, window, cx),
             Action::AddShader => self.add_shader(window, cx),
+            Action::AddUniform => self.add_uniform(cx),
             Action::RemoveShader(Some(shader)) => self.remove_shader(shader, window, cx),
             Action::Connect(shader) => self.wire_output(shader, window, cx),
             Action::ResetLayout => {
@@ -216,6 +218,7 @@ impl Menu {
 enum Action {
     File(FileAction),
     AddShader,
+    AddUniform,
     RemoveShader(Option<ShaderId>),
     Connect(Option<ShaderId>),
     ResetLayout,

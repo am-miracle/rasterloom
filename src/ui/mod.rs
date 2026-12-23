@@ -12,11 +12,14 @@ mod viewport;
 mod wires;
 mod workspace;
 
-use gpui::{Div, ElementId, FontWeight, IntoElement, div, prelude::*, px, rgb, svg};
+use gpui::{
+    Div, ElementId, Entity, FontWeight, IntoElement, Subscription, Window, div, prelude::*, px,
+    rgb, svg,
+};
+use gpui_component::input::{InputEvent, InputState};
 
-use crate::{graph::ShaderId, state::Workspace};
+use crate::{graph::NodeId, state::Workspace};
 
-pub(crate) use canvas::Node;
 pub(crate) use toolbar::Menu;
 
 // surfaces, deepest first
@@ -41,6 +44,8 @@ const SHADER_TINT: u32 = 0x5c_3419;
 const SHADER_EDGE: u32 = 0xd9_7706;
 const OUTPUT_TINT: u32 = 0x2e_2249;
 const OUTPUT_EDGE: u32 = 0x8b_5cf6;
+const UNIFORM_TINT: u32 = 0x12_3a3a;
+const UNIFORM_EDGE: u32 = 0x2d_d4bf;
 
 const UI_FONT: &str = "Inter";
 const MONO_FONT: &str = "JetBrains Mono";
@@ -65,6 +70,12 @@ impl Control {
 }
 
 impl Workspace {
+    fn node_title(&self, node: NodeId) -> String {
+        self.project
+            .title(node)
+            .map_or_else(|| derived_name(node), ToOwned::to_owned)
+    }
+
     fn control(&self) -> Control {
         if self.file_busy {
             Control::Disabled
@@ -82,8 +93,38 @@ impl Workspace {
     }
 }
 
-fn shader_name(id: ShaderId) -> String {
-    format!("Fragment Shader {id}")
+/// A one-line field for a card's title, left empty until the author types one
+/// so the derived name can keep following the node's id.
+fn title_input(
+    node: NodeId,
+    stored: Option<&str>,
+    window: &mut Window,
+    cx: &mut gpui::Context<'_, Workspace>,
+) -> (Entity<InputState>, Subscription) {
+    let input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(derived_name(node))
+            .default_value(stored.unwrap_or_default().to_owned())
+    });
+    let subscription = cx.subscribe_in(&input, window, move |workspace, input, event, _, cx| {
+        // a file dialog is holding a copy of the project to replace this one
+        if matches!(event, InputEvent::Change) && !workspace.file_busy {
+            let typed = input.read(cx).value().to_string();
+            if workspace.project.set_title(node, &typed) {
+                cx.notify();
+            }
+        }
+    });
+    (input, subscription)
+}
+
+/// What a card is called when the author has not renamed it.
+fn derived_name(node: NodeId) -> String {
+    match node {
+        NodeId::Shader(id) => format!("Fragment Shader {id}"),
+        NodeId::Uniform(id) => format!("Uniform {id}"),
+        NodeId::Output => "Viewport Output".to_owned(),
+    }
 }
 
 fn icon(name: &'static str, color: u32) -> impl IntoElement {

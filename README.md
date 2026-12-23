@@ -4,15 +4,16 @@ A native visual shader sandbox for Rust, built on GPUI and wgpu.
 
 Rasterloom puts a node graph, a live WGSL editor and a rendered preview in one desktop window — no browser wrapper, no game engine. Edit a fragment shader and the preview follows your keystrokes.
 
-## Features (v0.1)
+## Features
 
 - **Live WGSL editing.** Type in the editor and the preview re-renders after a short pause. Compile errors appear inline under the source, with wgpu's own diagnostics.
 - **Animation.** Declare the `Globals` uniform and the preview starts running a clock, so `globals.time` advances frame to frame. A shader that does not ask for it stays a single still frame.
+- **Uniform nodes.** Give a shader named params on sliders, wired in from a Uniform node and saved with the project. Moving a slider re-renders at once, with no recompile.
 - **Last good frame.** A broken edit never blanks the preview: the last frame that compiled stays on screen while you fix the shader.
-- **Graph with a single Output.** Add fragment shaders, then click **Connect** or drag a node onto the Output card to choose what the preview shows.
+- **Graph with a single Output.** Add fragment shaders, then click a node's output port or pick a **Target** to choose what the preview shows.
 - **Built-in vertex stage.** Rasterloom supplies the full-screen triangle and normalized coordinates, so a shader is just the pixel math.
-- **JSON project files.** Save and reopen a graph, drafts included. Saves are atomic — an interrupted write cannot truncate your work.
-- **Starter preset.** `assets/presets/01_animated_plasma.json` is ready to open.
+- **JSON project files.** Save and reopen a graph, drafts included, with its params and the names you gave its cards. Saves are atomic — an interrupted write cannot truncate your work, and projects from earlier versions are upgraded as they open.
+- **Starter preset.** `assets/presets/01_animated_plasma.json` is ready to open, with `speed` and `scale` on sliders.
 
 ## Quick start
 
@@ -49,7 +50,28 @@ struct Globals {
 @group(0) @binding(0) var<uniform> globals: Globals;
 ```
 
-`time` is seconds since the preview clock started, and `resolution` is the preview size in pixels. **Run** restarts that clock, so an animation replays from `time = 0`. Group 0, binding 1 is reserved for the per-shader params a Uniform node will fill, so leave it alone for now.
+`time` is seconds since the preview clock started, and `resolution` is the preview size in pixels. **Run** restarts that clock, so an animation replays from `time = 0`.
+
+## Params and the Uniform node
+
+A Uniform node gives one shader up to sixteen named params on sliders. Add it from **+ Add Node**, click its **params** port to attach it to the shader you have selected, then add params and rename them. One Uniform node feeds one shader, so attaching it elsewhere moves it.
+
+Their values go into a `Params` block at group 0, binding 1. The shader declares the matching struct itself, as it does for `Globals`, and **Copy** puts the declaration the panel generates on the clipboard:
+
+```wgsl
+struct Params {
+    speed: f32,
+    scale: f32,
+    _pad2: f32,
+    _pad3: f32,
+};
+
+@group(0) @binding(1) var<uniform> params: Params;
+```
+
+Members follow the order the node lists its params in, so renaming or reordering one changes the declaration the shader has to match. A name has to work as a WGSL member name, and the field turns red and keeps the stored name if it will not. New params range from 0 to 1; to widen that, edit `min` and `max` in the project file.
+
+Why the block sits there, what the padding is for and which names are refused are in [ADR 0007](docs/adr/0007-params-at-group-zero-binding-one.md).
 
 ## Controls
 
@@ -57,9 +79,13 @@ struct Globals {
 | --- | --- |
 | Edit a shader | Click its card on the Graph Canvas |
 | Move a card | Drag its header |
-| Add a shader | **Add Node**, or **Edit → Add Fragment Shader** |
+| Add a node | **+ Add Node** on the canvas, or **Edit → Add Fragment Shader / Add Uniform Node** |
+| Rename a node | Its title field, in the editor strip or the params panel header |
 | Choose what the preview shows | Click the shader's output port, the **Target** dropdown, or **Graph → Connect Selected to Output** |
 | Clear the preview | Click the Output node's input port, or **Graph → Disconnect Output** |
+| Attach a Uniform node | Click its **params** port; it feeds the selected shader |
+| Detach a Uniform node | Click the shader's **params** input port |
+| Add or drop a param | **+ Param** in the params panel, or the **×** on its row |
 | Delete a shader | The **×** on its card, or **Edit → Remove Selected Shader** |
 | Zoom the canvas | The −/+ controls, bottom right |
 | Restart the animation | **Run** |
@@ -72,7 +98,7 @@ struct Globals {
 
 - [x] **v0.1** — three-pane workspace, fragment shader nodes, single Output, live compile with diagnostics, JSON projects
 - [x] **v0.2a** — the `Globals` uniform and a clock, so shaders animate
-- [ ] **v0.2b** — a Uniform node: per-shader params at binding 1, driven by sliders and saved with the project
+- [x] **v0.2b** — a Uniform node: per-shader params at binding 1, driven by sliders and saved with the project
 - [ ] **v0.3** — multipass graphs: `src/graph/topo.rs` for execution order and cycle detection, with one pass sampling another's texture
 - [ ] **v0.4** — compute passes and `src/gpu/buffer_viz.rs` to color-map a storage buffer into a preview texture
 - [ ] **Later** — texture importing, undo and redo, per-node GPU timing
@@ -81,11 +107,11 @@ struct Globals {
 
 - `src/main.rs` starts GPUI and opens the desktop window.
 - `src/state.rs` holds the active graph, shader selection, preview, and project status.
-- `src/graph/model.rs` defines the shader nodes and Output connection. `src/graph/io.rs` handles JSON project files.
-- `src/gpu/context.rs` initializes wgpu. `src/gpu/compiler.rs` compiles WGSL, and `src/gpu/executor.rs` renders the preview image.
-- `src/ui/workspace.rs` lays out the workspace and handles file dialogs. The pane implementations are in `canvas.rs`, `editor.rs`, and `viewport.rs`. `inspector.rs` holds the active node's controls, where the Uniform node's sliders will go.
+- `src/graph/model.rs` defines the nodes, their params and the edges between them. `src/graph/io.rs` handles JSON project files, and upgrades ones written before the graph held edges.
+- `src/gpu/context.rs` initializes wgpu. `src/gpu/compiler.rs` compiles WGSL and generates the `Params` declaration, and `src/gpu/executor.rs` fills both uniform blocks and renders the preview image.
+- `src/ui/workspace.rs` lays out the workspace and handles file dialogs. The pane implementations are in `canvas.rs`, `editor.rs`, and `viewport.rs`. `inspector.rs` holds the active node's controls, including the Uniform node's sliders.
 
-Decisions behind the shader interface, the Output connection and the save format are recorded in [`docs/adr/`](docs/adr).
+Decisions behind the shader interface, the Output connection, the uniform blocks and the save format are recorded in [`docs/adr/`](docs/adr).
 
 ## Built with
 
