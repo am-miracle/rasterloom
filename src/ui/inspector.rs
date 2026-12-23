@@ -109,18 +109,16 @@ impl Workspace {
         cx.notify();
     }
 
-    // only the shader this uniform feeds needs a new frame
+    // only a uniform that feeds a shader can change what is rendered
     fn params_changed(
         &mut self,
         uniform: UniformId,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Some(shader) = self.project.uniform_target(uniform)
-            && self.project.output() == Some(shader)
-        {
-            self.preview_params
-                .replace(self.project.params_for(shader).to_vec());
+        if self.project.uniform_target(uniform).is_some() {
+            // a slider cannot tangle a graph, so a refusal here is impossible
+            drop(self.publish_passes());
             // a render already in flight picks the new values up itself
             if !self.rendering {
                 self.start_preview(Start::Immediate, window, cx);

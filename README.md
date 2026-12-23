@@ -10,10 +10,11 @@ Rasterloom puts a node graph, a live WGSL editor and a rendered preview in one d
 - **Animation.** Declare the `Globals` uniform and the preview starts running a clock, so `globals.time` advances frame to frame. A shader that does not ask for it stays a single still frame.
 - **Uniform nodes.** Give a shader named params on sliders, wired in from a Uniform node and saved with the project. Moving a slider re-renders at once, with no recompile.
 - **Last good frame.** A broken edit never blanks the preview: the last frame that compiled stays on screen while you fix the shader.
+- **Multipass graphs.** Feed one shader's frame into another's texture slot, up to four a shader and eight passes a preview. The chain is sorted so each pass renders before whatever reads it, and a connection that would close a loop is refused.
 - **Graph with a single Output.** Add fragment shaders, then click a node's output port or pick a **Target** to choose what the preview shows.
 - **Built-in vertex stage.** Rasterloom supplies the full-screen triangle and normalized coordinates, so a shader is just the pixel math.
 - **JSON project files.** Save and reopen a graph, drafts included, with its params and the names you gave its cards. Saves are atomic — an interrupted write cannot truncate your work, and projects from earlier versions are upgraded as they open.
-- **Starter preset.** `assets/presets/01_animated_plasma.json` is ready to open, with `speed` and `scale` on sliders.
+- **Starter presets.** Open one from the **Preset** menu: `01_animated_plasma.json` has `speed` and `scale` on sliders, and `02_blur_chain.json` blurs an animated ring pattern through a second pass.
 
 ## Quick start
 
@@ -54,7 +55,7 @@ struct Globals {
 
 ## Params and the Uniform node
 
-A Uniform node gives one shader up to sixteen named params, each a row on its card. Add it from **+ Add Node**, click its port to attach it to the shader you have selected, then build the block on the card itself: **+** in its header adds a param, clicking a name opens it for renaming, and the **×** on a row drops it. One Uniform node feeds one shader, so attaching it elsewhere moves it.
+A Uniform node gives one shader up to sixteen named params, each a row on its card. Add it from **+ Add Node**, click its port and then the shader's **params** port to attach it, then build the block on the card itself: **+** in its header adds a param, clicking a name opens it for renaming, and the **×** on a row drops it. One Uniform node feeds one shader, so attaching it elsewhere moves it.
 
 Their values go into a `Params` block at group 0, binding 1. The shader declares the matching struct itself, as it does for `Globals`, and **Copy params block** in the card's **⋯** menu puts the generated declaration on the clipboard:
 
@@ -69,11 +70,26 @@ struct Params {
 @group(0) @binding(1) var<uniform> params: Params;
 ```
 
-One connection carries the whole block, so an empty card shows a single **params** port and a card with members shows one port per param. Clicking any of them, on either card, attaches or detaches all of them together.
+One connection carries the whole block, so an empty card shows a single **params** port and a card with members shows one port per param. Any of them, on either card, stands for all of them.
 
 Members follow the order the node lists its params in, so renaming or reordering one changes the declaration the shader has to match. A name has to work as a WGSL member name, and the field turns red and keeps the stored name if it will not. New params range from 0 to 1; to widen that, edit `min` and `max` in the project file.
 
 Why the block sits there, what the padding is for and which names are refused are in [ADR 0007](docs/adr/0007-params-at-group-zero-binding-one.md).
+
+## Passes and texture inputs
+
+A shader can sample what another shader rendered. Click the source shader's **color** port, then the **input1** port on the shader that should read it — two clicks, in either order, because a shader has four slots and which one a wire lands on has to be said rather than assumed. A card shows the slots it is using plus the next free one, so it grows a row at a time.
+
+The frames arrive at group 1, and the card's **⋯** menu copies the declaration for the slots it is carrying:
+
+```wgsl
+@group(1) @binding(0) var frame_sampler: sampler;
+@group(1) @binding(1) var input1: texture_2d<f32>;
+```
+
+Every slot is bound whether a shader declares it or not; an unconnected one reads as transparent black. The passes are sorted from the Output backwards, so each renders before whatever reads it and a shader no chain reaches is not rendered at all. A connection that would leave a shader reading its own frame back is refused as you make it, and a chain deeper than eight passes is refused as the file opens.
+
+Why group 1, why four slots and why the names are fixed are in [ADR 0008](docs/adr/0008-frames-at-group-one.md); why wiring takes two clicks is in [ADR 0009](docs/adr/0009-wiring-takes-two-clicks.md).
 
 ## Controls
 
@@ -85,17 +101,19 @@ Why the block sits there, what the padding is for and which names are refused ar
 | Rename a node | Click its title on the card |
 | Choose what the preview shows | Click the shader's output port, the **Target** dropdown, or **Graph → Connect Selected to Output** |
 | Clear the preview | Click the Output node's input port, or **Graph → Disconnect Output** |
-| Attach a Uniform node | Click any of its ports; it feeds the selected shader |
-| Detach a Uniform node | Click any of the shader's input ports |
+| Connect two ports | Click one, then the other; a click on the graph cancels |
+| Remove a connection | Click a connected port with nothing armed |
+| Feed one shader into another | Its **color** port, then the reader's **input1** port |
 | Add or drop a param | **+** in the Uniform card's header, or the **×** on its row |
 | Rename a param | Click its name on the card |
-| Copy the `Params` declaration | **⋯** on the Uniform card |
+| Copy a WGSL declaration | **⋯** on the card that carries it |
 | Delete a shader | The **×** on its card, or **Edit → Remove Selected Shader** |
 | Zoom the canvas | The −/+ controls, bottom right |
 | Reach a card past the pane | Scroll the Graph Canvas |
 | Restart the animation | **Run** |
 | Show or hide the preview | **Preview**, or the **×** on the pane |
 | New, open, save, quit | **File** in the toolbar |
+| Open a bundled graph | **Preset** in the toolbar |
 
 ⌘Q quits; no other keyboard shortcuts are wired up yet.
 
@@ -104,7 +122,7 @@ Why the block sits there, what the padding is for and which names are refused ar
 - [x] **v0.1** — three-pane workspace, fragment shader nodes, single Output, live compile with diagnostics, JSON projects
 - [x] **v0.2a** — the `Globals` uniform and a clock, so shaders animate
 - [x] **v0.2b** — a Uniform node: per-shader params at binding 1, driven by sliders and saved with the project
-- [ ] **v0.3** — multipass graphs: `src/graph/topo.rs` for execution order and cycle detection, with one pass sampling another's texture
+- [x] **v0.3** — multipass graphs: `src/graph/topo.rs` for execution order and cycle detection, with one pass sampling another's texture
 - [ ] **v0.4** — compute passes and `src/gpu/buffer_viz.rs` to color-map a storage buffer into a preview texture
 - [ ] **Later** — texture importing, undo and redo, per-node GPU timing
 
@@ -112,11 +130,11 @@ Why the block sits there, what the padding is for and which names are refused ar
 
 - `src/main.rs` starts GPUI and opens the desktop window.
 - `src/state.rs` holds the active graph, shader selection, preview, and project status.
-- `src/graph/model.rs` defines the nodes, their params and the edges between them. `src/graph/io.rs` handles JSON project files, and upgrades ones written before the graph held edges.
-- `src/gpu/context.rs` initializes wgpu. `src/gpu/compiler.rs` compiles WGSL and generates the `Params` declaration, and `src/gpu/executor.rs` fills both uniform blocks and renders the preview image.
-- `src/ui/workspace.rs` lays out the workspace and handles file dialogs. The pane implementations are in `canvas.rs`, `editor.rs`, and `viewport.rs`. `inspector.rs` holds the active node's controls, including the Uniform node's sliders.
+- `src/graph/model.rs` defines the nodes, their params and the edges between them. `src/graph/topo.rs` sorts those edges into the order the passes render in and rejects loops. `src/graph/io.rs` handles JSON project files, and upgrades ones written before the graph held edges.
+- `src/gpu/context.rs` initializes wgpu and pools a render target a pass. `src/gpu/compiler.rs` compiles WGSL and generates the `Params` and group 1 declarations, and `src/gpu/executor.rs` fills the uniform blocks, renders each pass into its own texture and reads the last one back.
+- `src/ui/workspace.rs` lays out the workspace and handles file dialogs. The pane implementations are in `canvas.rs`, `editor.rs`, and `viewport.rs`. `inspector.rs` holds the controls behind a card, including the Uniform node's sliders.
 
-Decisions behind the shader interface, the Output connection, the uniform blocks and the save format are recorded in [`docs/adr/`](docs/adr).
+Decisions behind the shader interface, the Output connection, the uniform blocks, the texture inputs and the save format are recorded in [`docs/adr/`](docs/adr).
 
 ## Built with
 

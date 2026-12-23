@@ -135,4 +135,22 @@ mod tests {
             "a preset names its cards"
         );
     }
+
+    #[test]
+    fn the_blur_preset_chains_two_passes() {
+        let preset = include_str!("../../assets/presets/02_blur_chain.json");
+        let project = Project::parse(preset).unwrap();
+        assert_eq!(project.name(), Some("Multi-Pass Blur Chain"));
+        assert_eq!(project.passes(), Ok(vec![1, 2]), "the rings render first");
+        assert_eq!(project.input(2, 1), Some(1), "the blur reads slot 1");
+        assert_eq!(project.attached(2), Some(1), "the radius feeds the blur");
+        assert_eq!(project.params_for(2).len(), 1);
+
+        // and it is written back exactly as it is bundled, so loading a preset
+        // and saving it is not an edit
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("graph.json");
+        project.save(&path).unwrap();
+        assert_eq!(Project::open(&path).unwrap(), project);
+    }
 }

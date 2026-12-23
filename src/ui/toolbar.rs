@@ -1,8 +1,8 @@
-//! the toolbar: file menus, the preset chip and the Run button
+//! the toolbar: the file, edit, graph and preset menus, and the Run button
 
 use gpui::{
-    Context, Div, FontWeight, MouseButton, MouseDownEvent, Window, deferred, div, prelude::*, px,
-    rgb,
+    Context, Div, FontWeight, IntoElement, MouseButton, MouseDownEvent, Window, deferred, div,
+    prelude::*, px, rgb,
 };
 
 use crate::graph::ShaderId;
@@ -39,6 +39,12 @@ impl Workspace {
                     on_shader,
                 ),
             ],
+            // the bundled graphs are file actions like Open, so they are a
+            // menu of them rather than a chip a preset
+            Menu::Preset => PRESETS
+                .iter()
+                .map(|(label, source)| (*label, Action::File(FileAction::Preset(source)), always))
+                .collect(),
             Menu::Graph => vec![
                 (
                     "Connect Selected to Output",
@@ -85,59 +91,96 @@ impl Workspace {
             .child(
                 icon_button(menu.label(), menu.glyph(), menu.label(), self.control())
                     .when(open, |button| button.bg(rgb(CONTROL)))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.menu = if view.menu == Some(menu) {
-                            None
-                        } else {
-                            Some(menu)
-                        };
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(move |view, _, _, cx| view.open_menu(menu, cx))),
+            )
+            .when(open, |wrapper| wrapper.child(self.menu_list(menu, cx)))
+    }
+
+    /// The chip that opens the bundled graphs, showing which one is loaded.
+    fn preset_menu(&self, cx: &mut Context<'_, Self>) -> Div {
+        let open = self.menu == Some(Menu::Preset);
+        let loaded = self
+            .project
+            .name()
+            .map_or_else(|| "Choose".to_owned(), ToOwned::to_owned);
+        div()
+            .relative()
+            .child(
+                div()
+                    .id("preset")
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .px_2()
+                    .py_1()
+                    .text_size(px(LABEL_SIZE))
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .when(open, |chip| chip.bg(rgb(BORDER)))
+                    .hover(|style| style.bg(rgb(BORDER)))
+                    .child(super::icon(Menu::Preset.glyph(), ACCENT))
+                    .child(loaded)
+                    .child(super::icon("chevron_down", MUTED))
+                    .on_click(cx.listener(|view, _, _, cx| view.open_menu(Menu::Preset, cx))),
             )
             .when(open, |wrapper| {
-                // painted after the panes so the menu is not buried by the canvas
-                wrapper.child(deferred(
-                    div()
-                        .absolute()
-                        .top(px(28.0))
-                        .left_0()
-                        .w(px(220.0))
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(PANEL))
-                        .shadow_lg()
-                        .p_1()
-                        .children(self.menu_items(menu).into_iter().map(
-                            |(label, action, control)| {
-                                let disabled = control.is_disabled();
-                                div()
-                                    .id(label)
-                                    .rounded_sm()
-                                    .px_2()
-                                    .py_1()
-                                    .text_size(px(LABEL_SIZE))
-                                    .when(disabled, |item| item.text_color(rgb(MUTED)))
-                                    .when(!disabled, |item| {
-                                        item.cursor_pointer().hover(|style| style.bg(rgb(BORDER)))
-                                    })
-                                    .child(label)
-                                    // mouse down, so dismissal cannot beat the click
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |view, _, window, cx| {
-                                            if disabled {
-                                                view.menu = None;
-                                                cx.notify();
-                                            } else {
-                                                view.run_action(action, window, cx);
-                                            }
-                                        }),
-                                    )
-                            },
-                        )),
-                ))
+                wrapper.child(self.menu_list(Menu::Preset, cx))
             })
+    }
+
+    fn open_menu(&mut self, menu: Menu, cx: &mut Context<'_, Self>) {
+        self.menu = (self.menu != Some(menu)).then_some(menu);
+        cx.notify();
+    }
+
+    fn menu_list(&self, menu: Menu, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        // painted after the panes so the menu is not buried by the canvas
+        deferred(
+            div()
+                .absolute()
+                .top(px(28.0))
+                .left_0()
+                .w(px(220.0))
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(PANEL))
+                .shadow_lg()
+                .p_1()
+                .children(
+                    self.menu_items(menu)
+                        .into_iter()
+                        .map(|(label, action, control)| {
+                            let disabled = control.is_disabled();
+                            div()
+                                .id(label)
+                                .rounded_sm()
+                                .px_2()
+                                .py_1()
+                                .text_size(px(LABEL_SIZE))
+                                .when(disabled, |item| item.text_color(rgb(MUTED)))
+                                .when(!disabled, |item| {
+                                    item.cursor_pointer().hover(|style| style.bg(rgb(BORDER)))
+                                })
+                                .child(label)
+                                // mouse down, so dismissal cannot beat the click
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |view, _, window, cx| {
+                                        if disabled {
+                                            view.menu = None;
+                                            cx.notify();
+                                        } else {
+                                            view.run_action(action, window, cx);
+                                        }
+                                    }),
+                                )
+                        }),
+                ),
+        )
     }
 
     pub(super) fn toolbar(&self, cx: &mut Context<'_, Self>) -> Div {
@@ -189,29 +232,7 @@ impl Workspace {
             )
             .child(div().w(px(1.0)).h(px(16.0)).mx_2().bg(rgb(BORDER)))
             .child(div().text_color(rgb(MUTED)).child("Preset:"))
-            .children(PRESETS.iter().map(|(label, source)| {
-                div()
-                    .id(gpui::SharedString::from(*label))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .px_2()
-                    .py_1()
-                    .text_size(px(LABEL_SIZE))
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(BORDER)))
-                    .child(super::icon("blocks", ACCENT))
-                    .child(*label)
-                    .child(super::icon("chevron_down", MUTED))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.menu = None;
-                        view.load_preset(source, window, cx);
-                    }))
-            }))
+            .child(self.preset_menu(cx))
     }
 }
 
@@ -220,6 +241,7 @@ pub(crate) enum Menu {
     File,
     Edit,
     Graph,
+    Preset,
 }
 
 impl Menu {
@@ -228,6 +250,7 @@ impl Menu {
             Self::File => "File",
             Self::Edit => "Edit",
             Self::Graph => "Graph",
+            Self::Preset => "Preset",
         }
     }
 
@@ -236,6 +259,7 @@ impl Menu {
             Self::File => "file",
             Self::Edit => "pencil",
             Self::Graph => "git_graph",
+            Self::Preset => "blocks",
         }
     }
 }

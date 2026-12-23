@@ -13,9 +13,9 @@ use gpui::{Entity, Pixels, Point, RenderImage, Subscription, Task};
 use gpui_component::{input::InputState, slider::SliderState};
 
 use crate::{
-    gpu::PreviewRenderer,
-    graph::{NodeId, Param, Project, ShaderId, UniformId},
-    ui::Menu,
+    gpu::{Pass, PreviewRenderer},
+    graph::{NodeId, Project, ShaderId, UniformId},
+    ui::{Link, Menu},
 };
 
 /// The Live Preview pane's own toggles.
@@ -84,14 +84,18 @@ pub(crate) struct Workspace {
     pub(crate) frame_rate: Option<(f32, f32)>,
     pub(crate) rendering: bool,
     pub(crate) preview_pane: Rc<Cell<(u32, u32)>>,
-    // the values the next frame renders with, read afresh by a running render
-    pub(crate) preview_params: Rc<RefCell<Vec<Param>>>,
+    // what the next frame renders, read afresh by a running render so a slider
+    // does not have to replace the task that would publish it
+    pub(crate) preview_passes: Rc<RefCell<Vec<Pass>>>,
     pub(crate) preview_size: (u32, u32),
     pub(crate) readback_bytes: u32,
     pub(crate) diagnostic: Option<String>,
     // the canvas reports where it was painted so drags can work in its space
     pub(crate) canvas_origin: Rc<Cell<Point<Pixels>>>,
     pub(crate) dragged: Option<(NodeId, Point<Pixels>)>,
+    // the port a second click wires to, so a shader can be told which of its
+    // inputs a frame arrives on
+    pub(crate) armed: Option<(NodeId, Link)>,
     pub(crate) zoom: f32,
     pub(crate) menu: Option<Menu>,
     pub(crate) add_menu: bool,

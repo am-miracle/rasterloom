@@ -7,10 +7,11 @@ use wgpu::{
     BufferBindingType, BufferSize, ColorTargetState, ColorWrites, Device, ErrorFilter,
     FragmentState, MultisampleState, PipelineCompilationOptions, PipelineLayout,
     PipelineLayoutDescriptor, PrimitiveState, RenderPipeline, RenderPipelineDescriptor,
-    ShaderModule, ShaderModuleDescriptor, ShaderSource, ShaderStages, TextureFormat, VertexState,
+    SamplerBindingType, ShaderModule, ShaderModuleDescriptor, ShaderSource, ShaderStages,
+    TextureFormat, TextureSampleType, TextureViewDimension, VertexState,
 };
 
-use crate::graph::{PAD_PREFIX, PARAMS_MAX, Param};
+use crate::graph::{PAD_PREFIX, PARAMS_MAX, Param, TEXTURES_MAX};
 
 // draw one triangle over the preview without a vertex buffer
 const VERTEX: &str = r"
@@ -25,6 +26,12 @@ fn vs_main(@builtin(vertex_index) index: u32) -> Vertex {
     return Vertex(vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv);
 }
 ";
+
+// group 1 holds the frames a pass reads: one sampler, then a texture per slot
+pub(super) const SAMPLER_BINDING: u32 = 0;
+/// What a shader calls the sampler and the frames it reads, see ADR 0008.
+pub(crate) const SAMPLER_NAME: &str = "frame_sampler";
+pub(crate) const INPUT_PREFIX: &str = "input";
 
 pub(super) const GLOBALS_BYTES: usize = 16;
 pub(super) const PARAMS_BYTES: usize = PARAMS_MAX * 4;
@@ -54,19 +61,37 @@ pub(super) struct Shader {
 pub(super) struct Compiler {
     vertex: ShaderModule,
     uniforms: BindGroupLayout,
+    inputs: BindGroupLayout,
     layout: PipelineLayout,
     compiled: Mutex<HashMap<String, Shader>>,
 }
 
-// a uniform block the fragment stage may read, declared or not, see ADR 0005
+// a uniform block a stage may read, declared or not, see ADR 0005. Compute
+// passes read the same two blocks at the same addresses, so the visibility is
+// the one thing they do not have to redeclare.
 fn uniform_entry(binding: u32, size: u64) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
         binding,
-        visibility: ShaderStages::FRAGMENT,
+        visibility: ShaderStages::FRAGMENT.union(ShaderStages::COMPUTE),
         ty: BindingType::Buffer {
             ty: BufferBindingType::Uniform,
             has_dynamic_offset: false,
             min_binding_size: BufferSize::new(size),
+        },
+        count: None,
+    }
+}
+
+// a frame a pass may sample, bound whether the shader declares it or not: the
+// slots a graph leaves empty carry a blank texture so the layout never changes
+fn texture_entry(binding: u32) -> BindGroupLayoutEntry {
+    BindGroupLayoutEntry {
+        binding,
+        visibility: ShaderStages::FRAGMENT,
+        ty: BindingType::Texture {
+            sample_type: TextureSampleType::Float { filterable: true },
+            view_dimension: TextureViewDimension::D2,
+            multisampled: false,
         },
         count: None,
     }
@@ -85,14 +110,27 @@ impl Compiler {
                 uniform_entry(1, PARAMS_SIZE),
             ],
         });
+        let entries: Vec<BindGroupLayoutEntry> = std::iter::once(BindGroupLayoutEntry {
+            binding: SAMPLER_BINDING,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Sampler(SamplerBindingType::Filtering),
+            count: None,
+        })
+        .chain((1..=TEXTURES_MAX).map(|slot| texture_entry(u32::from(slot))))
+        .collect();
+        let inputs = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Rasterloom inputs"),
+            entries: &entries,
+        });
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Rasterloom preview layout"),
-            bind_group_layouts: &[Some(&uniforms)],
+            bind_group_layouts: &[Some(&uniforms), Some(&inputs)],
             immediate_size: 0,
         });
         Self {
             vertex,
             uniforms,
+            inputs,
             layout,
             compiled: Mutex::default(),
         }
@@ -100,6 +138,10 @@ impl Compiler {
 
     pub(super) fn uniforms(&self) -> &BindGroupLayout {
         &self.uniforms
+    }
+
+    pub(super) fn inputs(&self) -> &BindGroupLayout {
+        &self.inputs
     }
 
     pub(super) fn compile(
@@ -194,6 +236,32 @@ pub(crate) fn params_declaration(params: &[Param]) -> Option<String> {
     ))
 }
 
+/// The declaration a shader needs in order to sample the frames arriving on
+/// these slots, for the card to copy. The sampler comes with them, because a
+/// texture is of no use without one.
+pub(crate) fn inputs_declaration(slots: &[u8]) -> Option<String> {
+    let mut wanted: Vec<u8> = slots
+        .iter()
+        .copied()
+        .filter(|slot| (1..=TEXTURES_MAX).contains(slot))
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    if wanted.is_empty() {
+        return None;
+    }
+    let textures: Vec<String> = wanted
+        .iter()
+        .map(|slot| {
+            format!("@group(1) @binding({slot}) var {INPUT_PREFIX}{slot}: texture_2d<f32>;\n")
+        })
+        .collect();
+    Some(format!(
+        "@group(1) @binding({SAMPLER_BINDING}) var {SAMPLER_NAME}: sampler;\n{}",
+        textures.join("")
+    ))
+}
+
 // wgpu already accepted this source, so a parse failure is our bug
 fn binds_globals(source: &str) -> bool {
     wgpu::naga::front::wgsl::parse_str(source).is_ok_and(|module| {
@@ -247,6 +315,40 @@ mod tests {
             assert!(declares(&distinct), "{distinct:?} should declare");
         }
         assert!(!declares(&[]), "an empty struct does not parse");
+    }
+
+    // the layout binds a frame a slot whether the shader declares it or not,
+    // so what the card offers to paste has to parse and match that layout
+    #[test]
+    fn every_frame_declaration_parses_at_the_binding_it_is_bound_to() {
+        assert_eq!(inputs_declaration(&[]), None, "no slot, nothing to declare");
+        assert_eq!(
+            inputs_declaration(&[0, TEXTURES_MAX + 1]),
+            None,
+            "those are not texture slots"
+        );
+        for slots in [vec![1], vec![2], vec![1, 2], (1..=TEXTURES_MAX).collect()] {
+            let declaration = inputs_declaration(&slots).unwrap();
+            let module = wgpu::naga::front::wgsl::parse_str(&declaration)
+                .unwrap_or_else(|error| panic!("{slots:?}: {error}\n{declaration}"));
+            let bound: Vec<u32> = module
+                .global_variables
+                .iter()
+                .filter_map(|(_, variable)| variable.binding.as_ref())
+                .filter(|binding| binding.group == 1)
+                .map(|binding| binding.binding)
+                .collect();
+            for slot in &slots {
+                assert!(bound.contains(&u32::from(*slot)), "{slots:?}: {bound:?}");
+            }
+            assert!(
+                bound.contains(&SAMPLER_BINDING),
+                "a frame is of no use without the sampler"
+            );
+            assert!(declaration.contains(SAMPLER_NAME) && declaration.contains(INPUT_PREFIX));
+        }
+        // a slot asked for twice is declared once, since WGSL would refuse it
+        assert_eq!(inputs_declaration(&[1, 1]), inputs_declaration(&[1]));
     }
 
     #[test]

@@ -366,10 +366,6 @@ impl Project {
     /// Refuses a slot a shader does not have, a shader reading itself, and a
     /// connection that would leave the graph with no order to run in, so a
     /// tangle cannot be built one click at a time.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the canvas wires texture inputs in phase 4")
-    )]
     pub(crate) fn set_input(&mut self, shader: ShaderId, slot: u8, from: Option<ShaderId>) -> bool {
         if !(1..=TEXTURES_MAX).contains(&slot) || !self.shaders.contains_key(&shader) {
             return false;
@@ -395,10 +391,6 @@ impl Project {
 
     /// The shaders the preview renders, each one before whatever reads it.
     /// Empty when nothing is connected to the Output.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the preview renders the chain in phase 3")
-    )]
     pub(crate) fn passes(&self) -> Result<Vec<ShaderId>, Tangle> {
         topo::order(self)
     }
@@ -490,8 +482,12 @@ impl Project {
         true
     }
 
-    pub(crate) fn connections(&self) -> impl Iterator<Item = (NodeId, NodeId)> + '_ {
-        self.edges.iter().map(|edge| (edge.from, edge.to))
+    /// Every connection, with the slot it arrives on, so the canvas can draw a
+    /// wire to the row the author sees it arrive on.
+    pub(crate) fn connections(&self) -> impl Iterator<Item = (NodeId, NodeId, u8)> + '_ {
+        self.edges
+            .iter()
+            .map(|edge| (edge.from, edge.to, edge.slot))
     }
 
     pub(crate) fn name(&self) -> Option<&str> {

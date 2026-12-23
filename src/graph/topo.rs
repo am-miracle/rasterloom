@@ -77,13 +77,6 @@ pub(super) fn order(project: &Project) -> Result<Vec<ShaderId>, Tangle> {
 ///
 /// A connection into `on` from `shader` would close a loop exactly when this
 /// holds, which is what keeps `Project::set_input` from building one.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "reached through `Project::set_input`, wired in phase 4"
-    )
-)]
 pub(super) fn depends_on(project: &Project, shader: ShaderId, on: ShaderId) -> bool {
     if shader == on {
         return true;

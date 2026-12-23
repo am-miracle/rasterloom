@@ -23,6 +23,7 @@ use crate::{
     state::{Rename, Workspace},
 };
 
+pub(crate) use canvas::Link;
 pub(crate) use toolbar::Menu;
 
 // surfaces, deepest first
