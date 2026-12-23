@@ -104,7 +104,24 @@ mod tests {
     fn a_version_1_project_still_has_to_connect_a_shader_that_exists() {
         let dangling = Project::parse(r#"{ "version": 1, "shaders": { "1": "" }, "output": 2 }"#);
         assert!(dangling.is_err());
-        assert!(Project::parse(r#"{ "version": 3, "shaders": {} }"#).is_err());
+        // and a file from a newer build says so rather than losing what it holds
+        let newer = format!(r#"{{ "version": {}, "shaders": {{}} }}"#, VERSION + 1);
+        assert!(Project::parse(&newer).is_err());
+    }
+
+    // version 3 only added slots a version 2 file never used
+    #[test]
+    fn a_version_2_project_opens_as_it_was_written() {
+        let project = Project::parse(
+            r#"{
+                "version": 2,
+                "shaders": { "1": "@fragment\nfn fs_main() {}\n" },
+                "edges": [{ "from": "shader:1", "to": "output" }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(project.output(), Some(1));
+        assert_eq!(project.passes(), Ok(vec![1]));
     }
 
     #[test]
