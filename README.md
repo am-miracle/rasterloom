@@ -1,36 +1,50 @@
-# Rasterloom
+<h1 align="center">Rasterloom</h1>
 
-A native visual shader sandbox for Rust, built on GPUI and wgpu.
+<p align="center"><strong>A desktop WGSL sandbox with a node graph, live editor, and GPU preview.</strong></p>
 
-Rasterloom puts a node graph, a live WGSL editor and a rendered preview in one desktop window — no browser wrapper, no game engine. Edit a fragment shader and the preview follows your keystrokes.
+<p align="center">
+  <a href="#quick-start">Run locally</a> ·
+  <a href="#quick-try-gallery">Try a preset</a> ·
+  <a href="#writing-a-shader">Write a shader</a> ·
+  <a href="#controls">Controls</a> ·
+  <a href="#roadmap">Roadmap</a>
+</p>
 
-## Features
-
-- **Live WGSL editing.** Type in the editor and the preview re-renders after a short pause. Compile errors appear inline under the source that failed, with wgpu's own diagnostics, wherever in the chain that source sits.
-- **Animation.** Declare the `Globals` uniform and the preview starts running a clock, so `globals.time` advances frame to frame. A shader that does not ask for it stays a single still frame.
-- **Uniform nodes.** Give a shader named params on sliders, wired in from a Uniform node and saved with the project. Moving a slider re-renders at once, with no recompile.
-- **Last good frame.** A broken edit never blanks the preview: the last frame that compiled stays on screen while you fix the shader.
-- **Multipass graphs.** Feed one shader's frame into another's texture slot, up to four a shader and eight passes a preview. The chain is sorted so each pass renders before whatever reads it, and a connection that would close a loop is refused.
-- **Compute passes.** Fill a storage buffer with a `cs_main` kernel, then read it from a shader — or wire it straight to the Output and Rasterloom colour-maps it for you. The element count is the card's to set, and the dispatch follows the `@workgroup_size` the kernel declares.
-- **Image importing.** Drop an Image node on the canvas, pick a PNG, JPEG or WebP, and wire it into a shader's texture slot like any other frame. The project stores the path, relative to itself where it can be, so a graph and its images move together.
-- **Undo and redo.** ⌘Z walks the graph back — a wire, a deleted card, a dragged node, a typed line — and ⇧⌘Z walks it forward again. Inside a text field ⌘Z still undoes the typing, as it should.
-- **Per-pass GPU timing.** Each card reports what its pass spent on the GPU in the last frame, so a slow chain says which pass is the slow one. Measured with timestamp queries where the adapter has them, and silently absent where it does not.
-- **Graph with a single Output.** Add fragment shaders, then click a node's output port or pick a **Target** to choose what the preview shows.
-- **Built-in vertex stage.** Rasterloom supplies the full-screen triangle and normalized coordinates, so a shader is just the pixel math.
-- **JSON project files.** Save and reopen a graph, drafts included, with its params and the names you gave its cards. Saves are atomic — an interrupted write cannot truncate your work, and projects from earlier versions are upgraded as they open.
-- **Starter presets.** Open one from the **Preset** menu: `01_animated_plasma.json` has `speed` and `scale` on sliders, `02_blur_chain.json` blurs an animated ring pattern through a second pass, and `03_compute_noise.json` fills a 256x256 buffer with animated cell noise, driven by a `frequency` slider and colour-mapped straight at the Output.
+[![Illustration of the Rasterloom workspace showing a compute graph, WGSL editor, and noise preview](assets/gallery/compute_noise-gpui.jpg)](#quick-try-gallery)
 
 ## Quick start
 
-You need stable Rust via [rustup](https://rustup.rs) and your platform's graphics stack for wgpu and GPUI — Metal on macOS, Vulkan or DX12 on Windows, Vulkan on Linux. On macOS also install the Xcode Command Line Tools; GPUI compiles its Metal shaders at runtime.
+Install stable Rust with [rustup](https://rustup.rs). Rasterloom uses Metal on macOS, Vulkan or DX12 on Windows, and Vulkan on Linux. On macOS, install the Xcode Command Line Tools (`xcode-select --install`) for GPUI’s Metal shaders.
 
 ```sh
 git clone https://github.com/am-miracle/rasterloom.git
 cd rasterloom
-cargo run --release
+cargo run --release --locked
 ```
 
-`cargo run` works too, and dependencies are compiled with optimizations in debug builds so the preview stays responsive while you iterate on `src/`.
+Open **Preset → Animated Plasma** and drag **speed** on the **Plasma Controls** card. Select **Plasma Generator** to edit the WGSL and watch the preview update.
+
+`cargo run` also works for development. Dependencies are optimized in debug builds to keep the preview responsive.
+
+## Quick-try gallery
+
+Choose a graph from **Preset** in the toolbar. To open a copy from your checkout, use **File → Open…** and select its JSON file.
+
+| Preview | Try it in Rasterloom |
+| --- | --- |
+| <img src="assets/gallery/animated-plasma.webp" width="288" alt="Overlapping rainbow waves"> | **Animated Plasma**<br>One fragment shader draws moving waves. Drag `scale` on **Plasma Controls** to change their spacing.<br>[Animated Plasma JSON](assets/presets/01_animated_plasma.json) |
+| <img src="assets/gallery/blur-chain.webp" width="288" alt="Glowing cyan rings with softened edges"> | **Multi-Pass Blur Chain**<br>A second shader blurs the first pass. Take `radius` on **Blur Radius** from `0` to `16` to soften the rings.<br>[Multi-Pass Blur Chain JSON](assets/presets/02_blur_chain.json) |
+| <img src="assets/gallery/compute-noise.webp" width="288" alt="Grid of blue and gold noise cells"> | **Compute Noise Field**<br>A compute kernel fills a 256 × 256 buffer that feeds **Output**. Raise `frequency` on **Field Controls** to make the cells smaller.<br>[Compute Noise Field JSON](assets/presets/03_compute_noise.json) |
+
+## What you can build
+
+| Workflow | What Rasterloom gives you |
+| --- | --- |
+| [Live shader editing](#writing-a-shader) | Inline WGSL diagnostics on the pass that failed, with the last successful frame held while you fix the source. |
+| [Parameter controls](#params-and-the-uniform-node) | Named slider values you can adjust without recompiling and save with the graph. |
+| [Multipass graphs](#passes-and-texture-inputs) | Up to four texture inputs per shader and eight passes per preview, with dependency ordering and cycle checks. |
+| [Compute and images](#compute-passes) | Read an upstream storage buffer, colour-map it directly at Output, or [import PNG, JPEG, and WebP textures](#imported-images). |
+| [Timing](#pass-timing) and [undo](#undo-and-redo) | Per-pass GPU timing on supported adapters and undo/redo for graph changes. JSON projects save atomically, keep unfinished drafts, and upgrade older formats on open. |
 
 ## Writing a shader
 
@@ -76,13 +90,13 @@ struct Params {
 
 One connection carries the whole block, so an empty card shows a single **params** port and a card with members shows one port per param. Any of them, on either card, stands for all of them.
 
-Members follow the order the node lists its params in, so renaming or reordering one changes the declaration the shader has to match. A name has to work as a WGSL member name, and the field turns red and keeps the stored name if it will not. New params range from 0 to 1; to widen that, edit `min` and `max` in the project file.
+The shader reads values in the order listed on the Uniform card. Deleting a parameter shifts later values into earlier slots, so re-copy the declaration and update the shader’s field references. After a rename, update references if you paste the declaration with the new name. The name field turns red and preserves the stored name if the new name is invalid in WGSL. New params range from 0 to 1. To change that range, edit `min` and `max` in the project file.
 
 Why the block sits there, what the padding is for and which names are refused are in [ADR 0007](docs/adr/0007-params-at-group-zero-binding-one.md).
 
 ## Passes and texture inputs
 
-A shader can sample what another shader rendered. Click the source shader's **color** port, then the **input1** port on the shader that should read it — two clicks, in either order, because a shader has four slots and which one a wire lands on has to be said rather than assumed. A card shows the slots it is using plus the next free one, so it grows a row at a time.
+A shader can sample what another shader rendered. Click an unconnected texture input such as **input1** on the reader, then click **color** on the source shader. Either end can start the connection if that port is free. A shader card shows the slots it uses plus the next free one, up to four.
 
 The frames arrive at group 1, and the card's **⋯** menu copies the declaration for the slots it is carrying:
 
@@ -107,7 +121,7 @@ The buffer arrives at group 2, and **Copy buffer binding** in the card's **⋯**
 
 A kernel reads `Globals` and its `Params` at the same addresses a shader does, so a Uniform node attaches to a compute card exactly as it does to a shader, and a kernel that binds `Globals` runs the clock for the whole graph.
 
-To read the buffer back, click the compute card's **values** port and then the **values** port on a shader — that port appears on every shader card once the graph holds a compute pass. The shader declares the same binding read-only, which is what its own **⋯** menu copies:
+To read the buffer in a shader, click its free **values** input, then the compute card’s **values** port. The input appears on every shader card once the graph holds a compute pass. The shader declares the binding read-only, which is what its own **⋯** menu copies:
 
 ```wgsl
 @group(2) @binding(0) var<storage, read> values: array<f32>;
@@ -153,14 +167,14 @@ A graph that reads no clock is not pipelined: it is drawn once an edit, so it wa
 | Move a card | Drag its header |
 | Add a node | **+ Add Node** on the canvas, or **Edit → Add Fragment Shader / Add Compute Pass / Add Uniform Node** |
 | Rename a node | Click its title on the card |
-| Choose what the preview shows | Click a pass's output port, the **Target** dropdown, or **Graph → Connect Selected to Output** |
+| Choose what the preview shows | Choose a **Target**, use **Graph → Connect Selected to Output**, or wire the pass to Output |
 | Clear the preview | Click the Output node's input port, or **Graph → Disconnect Output** |
-| Connect two ports | Click one, then the other; a click on the graph cancels |
+| Connect two ports | Click a free port, then a compatible port. Click the canvas background to cancel |
 | Remove a connection | Click a connected port with nothing armed |
-| Feed one shader into another | Its **color** port, then the reader's **input1** port |
+| Feed one shader into another | Click the reader’s free **input1** port, then the source shader’s **color** port |
 | Import an image | **+ Add Node → Image**, then the file icon in its header |
 | Feed an image into a shader | The Image card's **image** port, then the shader's **input1** port |
-| Feed a buffer into a shader | The compute card's **values** port, then the shader's |
+| Feed a buffer into a shader | Connect the compute card's **values** port to the shader's **values** input |
 | Set how many values a kernel fills | The **−**/**+** beside **elements** on its card |
 | Add or drop a param | **+** in the Uniform card's header, or the **×** on its row |
 | Rename a param | Click its name on the card |
