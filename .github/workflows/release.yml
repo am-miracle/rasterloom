@@ -40,19 +40,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # gpui draws through blade on Linux and reads fonts through freetype and
-      # fontconfig, none of which the runner image carries
-      - name: Install Linux build dependencies
+      - uses: ./.github/actions/linux-deps
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y \
-            build-essential pkg-config libclang-dev \
-            libfontconfig-dev libfreetype6-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev \
-            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
-            libxcb-xfixes0-dev libxcb-xkb-dev libxcb-randr0-dev \
-            libxcb-cursor-dev libwayland-dev libvulkan-dev
 
       - name: Install Rust
         id: rust

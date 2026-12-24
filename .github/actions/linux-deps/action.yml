@@ -1,0 +1,20 @@
+name: Linux build dependencies
+description: >
+  System libraries gpui needs on Linux. It draws through blade and reads fonts
+  through freetype and fontconfig, none of which the runner image carries. Kept
+  here so the checks and the release build cannot drift apart.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install --no-install-recommends -y \
+          build-essential pkg-config libclang-dev \
+          libfontconfig-dev libfreetype6-dev \
+          libxkbcommon-dev libxkbcommon-x11-dev \
+          libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+          libxcb-xfixes0-dev libxcb-xkb-dev libxcb-randr0-dev \
+          libxcb-cursor-dev libwayland-dev libvulkan-dev
