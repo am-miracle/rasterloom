@@ -12,14 +12,16 @@ use crate::{
 };
 
 use super::{
-    BORDER, ERROR, LABEL_SIZE, SURFACE, TEXT, UI_FONT, Workspace, status::checkout_branch,
-    viewport::Start,
+    BORDER, ERROR, History, KEY_CONTEXT, LABEL_SIZE, Redo, SURFACE, TEXT, UI_FONT, Undo, Workspace,
+    status::checkout_branch, viewport::Start,
 };
 
 impl Workspace {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
         let project = Project::new();
         let mut workspace = Self {
+            history: History::new(&project),
+            focus: cx.focus_handle(),
             saved_project: project.clone(),
             project,
             path: None,
@@ -34,6 +36,9 @@ impl Workspace {
             rendering: false,
             preview_pane: Rc::new(Cell::new(DEFAULT_SIZE)),
             preview_passes: Rc::default(),
+            preview_order: Vec::new(),
+            timings: std::collections::BTreeMap::new(),
+            images: std::collections::BTreeMap::new(),
             preview_size: DEFAULT_SIZE,
             readback_bytes: 0,
             canvas_origin: Rc::default(),
@@ -51,20 +56,25 @@ impl Workspace {
             },
             branch: checkout_branch(),
             diagnostic: None,
+            blamed: None,
             preview_task: None,
             file_busy: false,
             file_error: None,
         };
-        workspace.select_shader(workspace.project.output(), window, cx);
+        workspace.select_pass(workspace.project.output_node(), window, cx);
+        // the graph holds the keyboard until a field is clicked into, so ⌘Z
+        // walks the graph back from the moment the window opens
+        window.focus(&workspace.focus);
         workspace.queue_preview(window, cx);
         workspace
     }
 
     pub(super) fn rerun(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.file_busy || self.project.output().is_none() {
+        if self.file_busy || self.project.output_node().is_none() {
             return;
         }
         self.diagnostic = None;
+        self.blamed = None;
         self.frame_rate = None;
         // restarting the clock makes Run visible on an animated shader
         self.clock = Instant::now();
@@ -76,6 +86,10 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         div()
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|view, _: &Undo, window, cx| view.undo(window, cx)))
+            .on_action(cx.listener(|view, _: &Redo, window, cx| view.redo(window, cx)))
             .flex()
             .flex_col()
             .size_full()

@@ -1,6 +1,6 @@
 //! the node graph: draggable cards, their ports and the zoom controls
 
-use std::{ops::RangeInclusive, rc::Rc, sync::Arc};
+use std::{ops::RangeInclusive, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     Bounds, Context, Div, FontWeight, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point,
@@ -11,15 +11,19 @@ use gpui::ClipboardItem;
 use gpui_component::{input::Input, slider::Slider};
 
 use crate::{
-    gpu::{INPUT_PREFIX, inputs_declaration, params_declaration},
-    graph::{NodeId, PARAMS_MAX, Position, ShaderId, TEXTURES_MAX, UniformId},
-    state::Rename,
+    gpu::{Access, INPUT_PREFIX, buffer_declaration, inputs_declaration, params_declaration},
+    graph::{
+        BUFFER_SLOT, ComputeId, ELEMENTS_MAX, Frame, NodeId, PARAMS_MAX, Position, ShaderId,
+        TEXTURES_MAX, TextureId, UniformId,
+    },
+    state::{Loaded, Rename},
 };
 
 use super::{
-    ACCENT, BORDER, CARD, CONTROL, ERROR, MONO_FONT, MUTED, OUTPUT_EDGE, OUTPUT_TINT, PANEL,
-    SHADER_EDGE, SHADER_TINT, SMALL_SIZE, TEXT, TITLE_SIZE, UNIFORM_EDGE, UNIFORM_TINT, Workspace,
-    button, icon, pane, viewport::Start,
+    ACCENT, BORDER, CARD, COMPUTE_EDGE, COMPUTE_TINT, CONTROL, ERROR, Edit, MONO_FONT, MUTED,
+    OUTPUT_EDGE, OUTPUT_TINT, PANEL, SHADER_EDGE, SHADER_TINT, SMALL_SIZE, TEXT, TEXTURE_EDGE,
+    TEXTURE_TINT, TITLE_SIZE, UNIFORM_EDGE, UNIFORM_TINT, Workspace, button, icon, pane,
+    viewport::Start,
 };
 
 pub(super) const NODE_WIDTH: f32 = 164.0;
@@ -70,6 +74,8 @@ pub(crate) enum Link {
     Texture(u8),
     /// A rendered frame leaving a shader, or arriving at the Output.
     Image,
+    /// A storage buffer leaving a compute pass, or arriving on a shader.
+    Buffer,
 }
 
 impl Port {
@@ -101,6 +107,29 @@ const IMAGE_IN: Port = Port {
     side: Side::In,
     row: 0,
 };
+// a compute pass hands its buffer on from the row a shader hands its frame on
+const BUFFER_OUT: Port = IMAGE_OUT;
+
+/// What both ends of a buffer connection are labelled with.
+const BUFFER_NAME: &str = "values";
+
+/// What the Add Node menu can put on the canvas.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Shader,
+    Compute,
+    Uniform,
+    Texture,
+}
+
+/// The link a connection arriving on a slot is shown as.
+fn arriving(slot: u8) -> Link {
+    if slot == BUFFER_SLOT {
+        Link::Buffer
+    } else {
+        Link::Texture(slot)
+    }
+}
 
 /// The texture slots a shader's card shows, given the highest one already
 /// carrying a frame: the ones in use, and the next free one to drop another
@@ -124,9 +153,24 @@ fn card_height(node: NodeId, count: usize) -> f32 {
             0 => ROW_HEIGHT,
             count => rows(count) * (ROW_HEIGHT + SLIDER_HEIGHT + 2.0 * ROW_GAP) - ROW_GAP,
         },
-        NodeId::Shader(_) => rows(count.max(1)) * (ROW_HEIGHT + ROW_GAP) - ROW_GAP,
+        // a compute card lists its rows the same way a shader's does, and an
+        // image card is one such row
+        NodeId::Shader(_) | NodeId::Compute(_) | NodeId::Texture(_) => {
+            rows(count.max(1)) * (ROW_HEIGHT + ROW_GAP) - ROW_GAP
+        }
     };
     HEADER_HEIGHT + 2.0 * BODY_PAD + body
+}
+
+/// What a pass's GPU time reads as on its card, short enough to sit beside the
+/// card's kind without pushing it out.
+fn millis(span: Duration) -> String {
+    let ms = span.as_secs_f64() * 1000.0;
+    if ms < 10.0 {
+        format!("{ms:.2} ms")
+    } else {
+        format!("{ms:.1} ms")
+    }
 }
 
 fn row_center(node: NodeId, row: u8) -> f32 {
@@ -138,7 +182,9 @@ fn row_center(node: NodeId, row: u8) -> f32 {
             NodeId::Uniform(_) => {
                 row * (ROW_HEIGHT + SLIDER_HEIGHT + 2.0 * ROW_GAP) + ROW_HEIGHT / 2.0
             }
-            NodeId::Shader(_) => row * (ROW_HEIGHT + ROW_GAP) + ROW_HEIGHT / 2.0,
+            NodeId::Shader(_) | NodeId::Compute(_) | NodeId::Texture(_) => {
+                row * (ROW_HEIGHT + ROW_GAP) + ROW_HEIGHT / 2.0
+            }
         }
 }
 
@@ -164,14 +210,15 @@ pub(super) fn port_anchor(node: NodeId, at: Position, port: Port, zoom: f32) -> 
 impl Workspace {
     pub(super) fn wire_output(
         &mut self,
-        shader: Option<ShaderId>,
+        pass: Option<NodeId>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.file_busy || self.project.output() == shader {
+        if self.file_busy || self.project.output_node() == pass {
             return;
         }
-        self.project.connect(shader);
+        self.project.connect_node(pass);
+        self.record(Edit::Structure);
         self.clear_preview(window, cx);
         self.queue_preview(window, cx);
         cx.notify();
@@ -179,19 +226,20 @@ impl Workspace {
 
     pub(super) fn wire_uniform(
         &mut self,
-        shader: ShaderId,
+        pass: NodeId,
         uniform: Option<UniformId>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.file_busy || self.project.attached(shader) == uniform {
+        if self.file_busy || self.project.attached(pass) == uniform {
             return;
         }
-        self.project.attach(shader, uniform);
+        self.project.attach(pass, uniform);
+        self.record(Edit::Structure);
         self.rebuild_controls(window, cx);
-        // the params a connected shader reads have just changed, whether it is
-        // this shader or the one the uniform was taken off
-        if self.project.output().is_some() {
+        // the params a connected pass reads have just changed, whether it is
+        // this pass or the one the uniform was taken off
+        if self.project.output_node().is_some() {
             self.start_preview(Start::Immediate, window, cx);
         }
         cx.notify();
@@ -202,6 +250,7 @@ impl Workspace {
             return;
         }
         if let Some(shader) = self.project.add_shader() {
+            self.record(Edit::Structure);
             self.select_shader(Some(shader), window, cx);
         } else {
             self.file_error = Some("This graph has exhausted its shader IDs.".into());
@@ -215,9 +264,81 @@ impl Workspace {
         }
         if self.project.add_uniform().is_none() {
             self.file_error = Some("This graph has exhausted its uniform IDs.".into());
+        } else {
+            self.record(Edit::Structure);
         }
         self.rebuild_controls(window, cx);
         cx.notify();
+    }
+
+    pub(super) fn add_compute(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.file_busy {
+            return;
+        }
+        if let Some(compute) = self.project.add_compute() {
+            self.record(Edit::Structure);
+            self.select_node(NodeId::Compute(compute), window, cx);
+        } else {
+            self.file_error = Some("This graph has exhausted its compute IDs.".into());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn add_texture(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.file_busy {
+            return;
+        }
+        if let Some(texture) = self.project.add_texture() {
+            self.record(Edit::Structure);
+            self.select_node(NodeId::Texture(texture), window, cx);
+        } else {
+            self.file_error = Some("This graph has exhausted its image IDs.".into());
+            cx.notify();
+        }
+    }
+
+    pub(super) fn remove_texture(
+        &mut self,
+        texture: TextureId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.file_busy {
+            return;
+        }
+        self.project.remove_texture(texture);
+        self.record(Edit::Structure);
+        self.forget_selection(NodeId::Texture(texture));
+        self.images.remove(&texture);
+        self.read_images(window, cx);
+        self.graph_changed(window, cx);
+    }
+
+    pub(super) fn remove_compute(
+        &mut self,
+        compute: ComputeId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.file_busy {
+            return;
+        }
+        // the trailing graph_changed clears the preview the pass was feeding,
+        // so disconnecting here records nothing of its own
+        if self.project.output_node() == Some(NodeId::Compute(compute)) {
+            self.project.connect_node(None);
+        }
+        self.project.remove_compute(compute);
+        self.forget_selection(NodeId::Compute(compute));
+        if self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.pass == NodeId::Compute(compute))
+        {
+            let next = self.next_pass();
+            self.select_pass(next, window, cx);
+        }
+        self.graph_changed(window, cx);
     }
 
     pub(super) fn remove_shader(
@@ -229,23 +350,22 @@ impl Workspace {
         if self.file_busy {
             return;
         }
-        if self.project.output() == Some(shader) {
-            self.wire_output(None, window, cx);
+        if self.project.output_node() == Some(NodeId::Shader(shader)) {
+            self.project.connect_node(None);
         }
         self.project.remove_shader(shader);
         self.forget_selection(NodeId::Shader(shader));
         if self
             .editor
             .as_ref()
-            .is_some_and(|editor| editor.shader == shader)
+            .is_some_and(|editor| editor.pass == NodeId::Shader(shader))
         {
-            let next = self
-                .project
-                .output()
-                .or_else(|| self.project.shaders().next());
-            self.select_shader(next, window, cx);
+            let next = self.next_pass();
+            self.select_pass(next, window, cx);
         }
-        cx.notify();
+        // a shader feeding another's slot is not the Output's own, so nothing
+        // above has republished the chain the running render still holds
+        self.graph_changed(window, cx);
     }
 
     pub(super) fn remove_uniform(
@@ -259,12 +379,37 @@ impl Workspace {
         }
         let fed = self.project.uniform_target(uniform);
         self.project.remove_uniform(uniform);
+        self.record(Edit::Structure);
         self.forget_selection(NodeId::Uniform(uniform));
         self.rebuild_controls(window, cx);
-        if fed.is_some() && self.project.output().is_some() {
+        if fed.is_some() && self.project.output_node().is_some() {
             self.start_preview(Start::Immediate, window, cx);
         }
         cx.notify();
+    }
+
+    /// What the editor falls back to once the pass it had open is gone: what
+    /// the Output reads, or failing that whatever pass is left.
+    pub(super) fn next_pass(&self) -> Option<NodeId> {
+        self.project.output_node().or_else(|| {
+            self.project
+                .shaders()
+                .map(NodeId::Shader)
+                .next()
+                .or_else(|| self.project.computes().map(NodeId::Compute).next())
+        })
+    }
+
+    /// Drop every interaction that names a node, for a graph being replaced
+    /// wholesale: a port armed in the old graph, or a menu open over one of
+    /// its cards, would otherwise land on whatever node the new graph gives
+    /// that id to.
+    pub(super) fn forget_nodes(&mut self) {
+        self.selection = None;
+        self.renaming = None;
+        self.armed = None;
+        self.card_menu = None;
+        self.dragged = None;
     }
 
     /// Drop the field held for a node that has just gone, so the title typed
@@ -331,8 +476,15 @@ impl Workspace {
         let ends = [(one, from, other, to), (other, to, one, from)];
         for (source, out, sink, into) in ends {
             match (source, out, sink, into) {
-                (NodeId::Shader(shader), Link::Image, NodeId::Output, _) => {
-                    self.wire_output(Some(shader), window, cx);
+                (NodeId::Shader(_), Link::Image, NodeId::Output, _)
+                | (NodeId::Compute(_), Link::Buffer, NodeId::Output, _) => {
+                    self.wire_output(Some(source), window, cx);
+                    return true;
+                }
+                (NodeId::Compute(compute), Link::Buffer, NodeId::Shader(shader), Link::Buffer) => {
+                    if self.project.set_buffer(shader, Some(compute)) {
+                        self.graph_changed(window, cx);
+                    }
                     return true;
                 }
                 (
@@ -341,7 +493,10 @@ impl Workspace {
                     NodeId::Shader(sink),
                     Link::Texture(slot),
                 ) => {
-                    if self.project.set_input(sink, slot, Some(shader)) {
+                    if self
+                        .project
+                        .set_input(sink, slot, Some(Frame::Pass(shader)))
+                    {
                         self.graph_changed(window, cx);
                     } else {
                         self.file_error =
@@ -349,8 +504,27 @@ impl Workspace {
                     }
                     return true;
                 }
-                (NodeId::Uniform(uniform), _, NodeId::Shader(shader), Link::Params) => {
-                    self.wire_uniform(shader, Some(uniform), window, cx);
+                (
+                    NodeId::Texture(texture),
+                    Link::Image,
+                    NodeId::Shader(sink),
+                    Link::Texture(slot),
+                ) => {
+                    if self
+                        .project
+                        .set_input(sink, slot, Some(Frame::Image(texture)))
+                    {
+                        self.graph_changed(window, cx);
+                    }
+                    return true;
+                }
+                (
+                    NodeId::Uniform(uniform),
+                    _,
+                    NodeId::Shader(_) | NodeId::Compute(_),
+                    Link::Params,
+                ) => {
+                    self.wire_uniform(sink, Some(uniform), window, cx);
                     return true;
                 }
                 _ => {}
@@ -367,25 +541,81 @@ impl Workspace {
         cx: &mut Context<'_, Self>,
     ) {
         match (node, link) {
-            (NodeId::Shader(shader), Link::Params) => self.wire_uniform(shader, None, window, cx),
+            (NodeId::Shader(_) | NodeId::Compute(_), Link::Params) => {
+                self.wire_uniform(node, None, window, cx);
+            }
             (NodeId::Shader(shader), Link::Texture(slot)) => {
                 if self.project.set_input(shader, slot, None) {
                     self.graph_changed(window, cx);
                 }
             }
-            (NodeId::Shader(_) | NodeId::Output, _) => self.wire_output(None, window, cx),
+            (NodeId::Shader(shader), Link::Buffer) => {
+                if self.project.set_buffer(shader, None) {
+                    self.graph_changed(window, cx);
+                }
+            }
+            (NodeId::Shader(_) | NodeId::Compute(_) | NodeId::Output, _) => {
+                self.wire_output(None, window, cx);
+            }
             (NodeId::Uniform(uniform), _) => {
-                if let Some(shader) = self.project.uniform_target(uniform) {
-                    self.wire_uniform(shader, None, window, cx);
+                if let Some(pass) = self.project.uniform_target(uniform) {
+                    self.wire_uniform(pass, None, window, cx);
+                }
+            }
+            (NodeId::Texture(texture), _) => {
+                if let Some((shader, slot)) = self.image_target(texture)
+                    && self.project.set_input(shader, slot, None)
+                {
+                    self.graph_changed(window, cx);
                 }
             }
         }
     }
 
+    /// The slot an Image node feeds, if it feeds one. An image arrives on one
+    /// slot at a time, as a pass's frame does.
+    fn image_target(&self, texture: TextureId) -> Option<(ShaderId, u8)> {
+        self.project.shaders().find_map(|shader| {
+            (1..=TEXTURES_MAX)
+                .find(|slot| self.project.input(shader, *slot) == Some(Frame::Image(texture)))
+                .map(|slot| (shader, slot))
+        })
+    }
+
     /// A rewired graph renders a different chain, so the preview starts over.
+    ///
+    /// Unless the chain it would run is the one already published: deleting a
+    /// card no chain reaches changes the graph without changing the render, and
+    /// the frame on screen is still that render's own, see ADR 0003.
     fn graph_changed(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.clear_preview(window, cx);
+        self.record(Edit::Structure);
+        self.republish(window, cx);
+    }
+
+    /// The republishing half of `graph_changed`, for a graph that arrived
+    /// rather than was edited and so has nothing to record.
+    pub(super) fn republish(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let published = self.preview_passes.borrow().clone();
+        if !self
+            .publish_passes()
+            .is_ok_and(|passes| passes == published)
+        {
+            self.clear_preview(window, cx);
+        }
         self.queue_preview(window, cx);
+        cx.notify();
+    }
+
+    /// A pass's own setting changed rather than the shape of the graph: the
+    /// chain still runs the same cards, so the frame on screen stays until the
+    /// next one replaces it, as a slider's does. An edit the GPU then refuses
+    /// leaves that frame up with the error beneath it, see ADR 0003.
+    pub(super) fn pass_changed(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        drop(self.publish_passes());
+        // a render already in flight picks the new plan up itself
+        if !self.rendering {
+            self.start_preview(Start::Immediate, window, cx);
+        }
         cx.notify();
     }
 
@@ -419,33 +649,56 @@ impl Workspace {
         )
     }
 
+    /// Whether a shader's card shows the port a buffer arrives on: only once
+    /// the graph holds a compute pass that could fill one.
+    fn offers_buffer(&self, shader: ShaderId) -> bool {
+        self.project.buffer(shader).is_some() || self.project.computes().next().is_some()
+    }
+
     /// Every port on a card: where it sits, what it connects, and the name
     /// beside it.
     fn ports(&self, node: NodeId) -> Vec<(Port, Link, String)> {
         match node {
             NodeId::Shader(shader) => {
-                let params = self.block_names(self.project.attached(shader));
+                let params = self.block_names(self.project.attached(NodeId::Shader(shader)));
                 let taken = params.len();
+                let slots: Vec<u8> = self.open_slots(shader).collect();
+                let after = taken + slots.len();
                 params
                     .into_iter()
                     .enumerate()
                     .map(|(row, name)| (Port::at(Side::In, row), Link::Params, name))
-                    .chain(self.open_slots(shader).enumerate().map(|(index, slot)| {
+                    .chain(slots.into_iter().enumerate().map(move |(index, slot)| {
                         (
                             Port::at(Side::In, taken + index),
                             Link::Texture(slot),
                             format!("{INPUT_PREFIX}{slot}"),
                         )
                     }))
+                    .chain(self.offers_buffer(shader).then(|| {
+                        (
+                            Port::at(Side::In, after),
+                            Link::Buffer,
+                            BUFFER_NAME.to_owned(),
+                        )
+                    }))
                     .chain([(IMAGE_OUT, Link::Image, "color (Texture2D)".to_owned())])
                     .collect()
             }
+            NodeId::Compute(compute) => self
+                .block_names(self.project.attached(NodeId::Compute(compute)))
+                .into_iter()
+                .enumerate()
+                .map(|(row, name)| (Port::at(Side::In, row), Link::Params, name))
+                .chain([(BUFFER_OUT, Link::Buffer, format!("{BUFFER_NAME} (Buffer)"))])
+                .collect(),
             NodeId::Uniform(uniform) => self
                 .block_names(Some(uniform))
                 .into_iter()
                 .enumerate()
                 .map(|(row, name)| (Port::at(Side::Out, row), Link::Params, name))
                 .collect(),
+            NodeId::Texture(_) => vec![(IMAGE_OUT, Link::Image, "image (Texture2D)".to_owned())],
             NodeId::Output => vec![(IMAGE_IN, Link::Image, "image".to_owned())],
         }
     }
@@ -463,21 +716,28 @@ impl Workspace {
     /// take away.
     fn connected(&self, node: NodeId, link: Link) -> Option<NodeId> {
         match (node, link) {
-            (NodeId::Shader(shader), Link::Params) => {
-                self.project.attached(shader).map(NodeId::Uniform)
+            (NodeId::Shader(_) | NodeId::Compute(_), Link::Params) => {
+                self.project.attached(node).map(NodeId::Uniform)
             }
             (NodeId::Shader(shader), Link::Texture(slot)) => {
-                self.project.input(shader, slot).map(NodeId::Shader)
+                self.project.input(shader, slot).map(|input| match input {
+                    Frame::Pass(from) => NodeId::Shader(from),
+                    Frame::Image(from) => NodeId::Texture(from),
+                })
             }
-            (NodeId::Shader(shader), Link::Image) => self
+            (NodeId::Shader(shader), Link::Buffer) => {
+                self.project.buffer(shader).map(NodeId::Compute)
+            }
+            (NodeId::Shader(_) | NodeId::Compute(_), _) => self
                 .project
-                .output()
-                .filter(|output| *output == shader)
+                .output_node()
+                .filter(|output| *output == node)
                 .map(|_| NodeId::Output),
-            (NodeId::Uniform(uniform), _) => {
-                self.project.uniform_target(uniform).map(NodeId::Shader)
-            }
-            (NodeId::Output, _) => self.project.output().map(NodeId::Shader),
+            (NodeId::Uniform(uniform), _) => self.project.uniform_target(uniform),
+            (NodeId::Texture(texture), _) => self
+                .image_target(texture)
+                .map(|(shader, _)| NodeId::Shader(shader)),
+            (NodeId::Output, _) => self.project.output_node(),
         }
     }
 
@@ -519,6 +779,7 @@ impl Workspace {
             (f32::from(event.position.y - origin.y - grab.y) / self.zoom).max(0.0),
         ];
         self.project.set_position(node, to);
+        self.record(Edit::Position(node));
         cx.notify();
     }
 
@@ -533,7 +794,16 @@ impl Workspace {
     pub(super) fn selected(&self) -> Option<ShaderId> {
         match self.selection.as_ref()?.node {
             NodeId::Shader(shader) => Some(shader),
-            NodeId::Uniform(_) | NodeId::Output => None,
+            NodeId::Uniform(_) | NodeId::Compute(_) | NodeId::Texture(_) | NodeId::Output => None,
+        }
+    }
+
+    /// The highlighted card's pass, whether it renders or computes, since
+    /// either may be what the Output reads.
+    pub(super) fn selected_pass(&self) -> Option<NodeId> {
+        match self.selection.as_ref()?.node {
+            pass @ (NodeId::Shader(_) | NodeId::Compute(_)) => Some(pass),
+            NodeId::Uniform(_) | NodeId::Texture(_) | NodeId::Output => None,
         }
     }
 
@@ -551,10 +821,20 @@ impl Workspace {
             NodeId::Shader(shader) => {
                 let params = self
                     .project
-                    .attached(shader)
+                    .attached(NodeId::Shader(shader))
                     .map_or(0, |uniform| self.project.params(uniform).len())
                     .max(1);
-                params + self.open_slots(shader).count()
+                params + self.open_slots(shader).count() + usize::from(self.offers_buffer(shader))
+            }
+            // the file it reads, and what reading it came to
+            NodeId::Texture(_) => 2,
+            // the ports, plus the row the element count sits on
+            NodeId::Compute(compute) => {
+                self.project
+                    .attached(NodeId::Compute(compute))
+                    .map_or(0, |uniform| self.project.params(uniform).len())
+                    .max(1)
+                    + 1
             }
         }
     }
@@ -564,12 +844,16 @@ impl Workspace {
         let at = self.project.position(node);
         let (tint, edge) = match node {
             NodeId::Shader(_) => (SHADER_TINT, SHADER_EDGE),
+            NodeId::Compute(_) => (COMPUTE_TINT, COMPUTE_EDGE),
             NodeId::Uniform(_) => (UNIFORM_TINT, UNIFORM_EDGE),
+            NodeId::Texture(_) => (TEXTURE_TINT, TEXTURE_EDGE),
             NodeId::Output => (OUTPUT_TINT, OUTPUT_EDGE),
         };
         let kind = match node {
             NodeId::Shader(_) => "Fragment Shader Node",
+            NodeId::Compute(_) => "Compute Pass Node",
             NodeId::Uniform(_) => "Uniform Node",
+            NodeId::Texture(_) => "Image Node",
             NodeId::Output => "Output Node",
         };
         let title = self.node_title(node);
@@ -604,10 +888,13 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                            if let NodeId::Shader(shader) = node {
-                                view.select_shader(Some(shader), window, cx);
-                            } else {
-                                view.select_node(node, window, cx);
+                            match node {
+                                NodeId::Shader(_) | NodeId::Compute(_) => {
+                                    view.select_pass(Some(node), window, cx);
+                                }
+                                NodeId::Uniform(_) | NodeId::Texture(_) | NodeId::Output => {
+                                    view.select_node(node, window, cx);
+                                }
                             }
                             view.start_drag(node, event.position, cx);
                         }),
@@ -617,7 +904,19 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .child(self.card_title(node, title, cx))
-                            .child(div().truncate().text_color(rgb(MUTED)).child(kind)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_color(rgb(MUTED))
+                                    .child(div().flex_1().min_w_0().truncate().child(kind))
+                                    .children(
+                                        self.timings
+                                            .get(&node)
+                                            .map(|span| div().flex_none().child(millis(*span))),
+                                    ),
+                            ),
                     )
                     .child(self.card_actions(node, cx)),
             )
@@ -692,10 +991,20 @@ impl Workspace {
                         )),
                     )
                 }
-                NodeId::Shader(_) | NodeId::Output => None,
+                NodeId::Texture(texture) => Some(
+                    action(
+                        "file_code",
+                        format!("choose-image-{texture}"),
+                        if self.file_busy { BORDER } else { MUTED },
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.choose_image(texture, window, cx);
+                    })),
+                ),
+                NodeId::Shader(_) | NodeId::Compute(_) | NodeId::Output => None,
             })
             .children(match node {
-                NodeId::Uniform(_) | NodeId::Shader(_) => Some(
+                NodeId::Uniform(_) | NodeId::Shader(_) | NodeId::Compute(_) => Some(
                     action("ellipsis", format!("menu-{node}"), MUTED).on_click(cx.listener(
                         move |view, _, _, cx| {
                             view.card_menu = (view.card_menu != Some(node)).then_some(node);
@@ -703,7 +1012,7 @@ impl Workspace {
                         },
                     )),
                 ),
-                NodeId::Output => None,
+                NodeId::Texture(_) | NodeId::Output => None,
             })
             .children(match node {
                 NodeId::Output => None,
@@ -712,6 +1021,8 @@ impl Workspace {
                         move |view, _, window, cx| match node {
                             NodeId::Shader(shader) => view.remove_shader(shader, window, cx),
                             NodeId::Uniform(uniform) => view.remove_uniform(uniform, window, cx),
+                            NodeId::Compute(compute) => view.remove_compute(compute, window, cx),
+                            NodeId::Texture(texture) => view.remove_texture(texture, window, cx),
                             NodeId::Output => {}
                         },
                     )),
@@ -732,9 +1043,23 @@ impl Workspace {
                 let slots: Vec<u8> = (1..=TEXTURES_MAX)
                     .filter(|slot| self.project.input(shader, *slot).is_some())
                     .collect();
-                ("Copy frame bindings", inputs_declaration(&slots))
+                let frames = inputs_declaration(&slots);
+                let buffer = self
+                    .project
+                    .buffer(shader)
+                    .map(|_| buffer_declaration(Access::Reads));
+                let declaration = (frames.is_some() || buffer.is_some()).then(|| {
+                    let mut text = frames.unwrap_or_default();
+                    text.push_str(&buffer.unwrap_or_default());
+                    text
+                });
+                ("Copy bindings", declaration)
             }
-            NodeId::Output => ("", None),
+            NodeId::Compute(_) => (
+                "Copy buffer binding",
+                Some(buffer_declaration(Access::Fills)),
+            ),
+            NodeId::Texture(_) | NodeId::Output => ("", None),
         }
     }
 
@@ -864,6 +1189,93 @@ impl Workspace {
             }))
     }
 
+    /// How many values a compute pass fills. Buffer sizes are powers of two
+    /// in practice, so the card steps rather than asks for a number.
+    fn element_row(&self, compute: ComputeId, cx: &mut Context<'_, Self>) -> Div {
+        let zoom = self.zoom;
+        let elements = self.project.elements(compute);
+        let step = |glyph: &'static str, to: u32, within: bool| {
+            // a file dialog is holding a copy of the project to replace this
+            // one, so a step taken now would be read back over
+            let on = within && !self.file_busy;
+            div()
+                .id(SharedString::from(format!("{glyph}-elements-{compute}")))
+                .flex_none()
+                .rounded_sm()
+                .cursor_pointer()
+                .child(icon(glyph, if on { MUTED } else { BORDER }))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if view.file_busy {
+                        return;
+                    }
+                    if view.project.set_elements(compute, to) {
+                        view.record(Edit::Elements(compute));
+                        view.pass_changed(window, cx);
+                    }
+                }))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(ROW_HEIGHT * zoom))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(rgb(MUTED))
+                    .child("elements"),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(TEXT))
+                    .child(elements.to_string()),
+            )
+            .child(step("minus", elements / 2, elements > 1))
+            .child(step(
+                "plus",
+                elements.saturating_mul(2),
+                elements < ELEMENTS_MAX,
+            ))
+    }
+
+    /// What an Image card says about its file: the size it came back as, or
+    /// why it did not. The whole message goes to the banner the pane carries,
+    /// since a card is too narrow to hold one.
+    fn image_row(&self, text: String, tint: u32) -> Div {
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .h(px(ROW_HEIGHT * self.zoom))
+            .child(div().truncate().text_color(rgb(tint)).child(text))
+    }
+
+    /// The file an Image node reads, by name alone: a card is too narrow for
+    /// the path, and the name is what the author recognises.
+    fn image_name(&self, texture: TextureId) -> String {
+        let Some(path) = self.project.texture_path(texture) else {
+            return "no image".to_owned();
+        };
+        std::path::Path::new(path).file_name().map_or_else(
+            || path.to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        )
+    }
+
+    /// What reading that file came to, shown under its name.
+    fn image_status(&self, texture: TextureId) -> (String, u32) {
+        match self.image_state(texture) {
+            Some(Loaded::Ready((width, height))) => (format!("{width}×{height}"), MUTED),
+            Some(Loaded::Reading) => ("reading…".to_owned(), MUTED),
+            Some(Loaded::Failed) => ("unreadable".to_owned(), ERROR),
+            None => ("choose a file".to_owned(), BORDER),
+        }
+    }
+
     fn node_body(&self, node: NodeId, cx: &mut Context<'_, Self>) -> Div {
         let zoom = self.zoom;
         let body = div()
@@ -876,37 +1288,53 @@ impl Workspace {
         match node {
             // inputs down the left, the image leaving from the right of the
             // first row, as the mock-up lays them out
-            NodeId::Shader(_) => body.child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(ROW_GAP * zoom))
-                            .flex_1()
-                            .min_w_0()
-                            .children(
+            NodeId::Shader(_) | NodeId::Compute(_) => body
+                .children(match node {
+                    NodeId::Compute(compute) => Some(self.element_row(compute, cx)),
+                    _ => None,
+                })
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(ROW_GAP * zoom))
+                                .flex_1()
+                                .min_w_0()
+                                .children(
+                                    ports
+                                        .iter()
+                                        .filter(|(port, _, _)| port.side == Side::In)
+                                        .map(|(port, link, name)| {
+                                            self.port_row(node, *port, *link, name.clone(), cx)
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div().flex().flex_col().gap(px(ROW_GAP * zoom)).children(
                                 ports
                                     .iter()
-                                    .filter(|(port, _, _)| port.side == Side::In)
+                                    .filter(|(port, _, _)| port.side == Side::Out)
                                     .map(|(port, link, name)| {
                                         self.port_row(node, *port, *link, name.clone(), cx)
                                     }),
                             ),
-                    )
-                    .child(
-                        div().flex().flex_col().gap(px(ROW_GAP * zoom)).children(
-                            ports
-                                .iter()
-                                .filter(|(port, _, _)| port.side == Side::Out)
-                                .map(|(port, link, name)| {
-                                    self.port_row(node, *port, *link, name.clone(), cx)
-                                }),
                         ),
-                    ),
-            ),
+                ),
+            NodeId::Texture(texture) => {
+                let (status, tint) = self.image_status(texture);
+                body.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(self.image_row(self.image_name(texture), TEXT))
+                        .child(self.port_row(node, IMAGE_OUT, Link::Image, "image".to_owned(), cx)),
+                )
+                .child(self.image_row(status, tint))
+            }
             // a card with no params still has the port the block leaves by,
             // so the label stays to say what the dot beside it is
             NodeId::Uniform(uniform) if self.project.params(uniform).is_empty() => body.children(
@@ -1073,8 +1501,12 @@ impl Workspace {
     // one button, as when a graph held one kind of node, now that it picks
     fn add_node(&self, cx: &mut Context<'_, Self>) -> Div {
         let open = self.add_menu;
-        let choices: [(&'static str, bool); 2] =
-            [("Fragment Shader", true), ("Uniform Node", false)];
+        let choices: [(&'static str, Kind); 4] = [
+            ("Fragment Shader", Kind::Shader),
+            ("Compute Pass", Kind::Compute),
+            ("Uniform Node", Kind::Uniform),
+            ("Image", Kind::Texture),
+        ];
         div()
             .relative()
             .child(
@@ -1103,7 +1535,7 @@ impl Workspace {
                             .bg(rgb(PANEL))
                             .shadow_lg()
                             .p_1()
-                            .children(choices.map(|(label, shader)| {
+                            .children(choices.map(|(label, kind)| {
                                 div()
                                     .id(label)
                                     .rounded_sm()
@@ -1118,10 +1550,11 @@ impl Workspace {
                                         MouseButton::Left,
                                         cx.listener(move |view, _, window, cx| {
                                             view.add_menu = false;
-                                            if shader {
-                                                view.add_shader(window, cx);
-                                            } else {
-                                                view.add_uniform(window, cx);
+                                            match kind {
+                                                Kind::Shader => view.add_shader(window, cx),
+                                                Kind::Compute => view.add_compute(window, cx),
+                                                Kind::Uniform => view.add_uniform(window, cx),
+                                                Kind::Texture => view.add_texture(window, cx),
                                             }
                                         }),
                                     )
@@ -1145,10 +1578,11 @@ impl Workspace {
             for row in 0..rows {
                 let (leaves, arrives) = match from {
                     NodeId::Uniform(_) => (Port::at(Side::Out, row), Port::at(Side::In, row)),
-                    // a frame arrives on the row its slot is shown on
+                    // a frame or a buffer arrives on the row its slot is
+                    // shown on
                     _ => (
                         IMAGE_OUT,
-                        self.port_of(to, Link::Texture(slot)).unwrap_or(IMAGE_IN),
+                        self.port_of(to, arriving(slot)).unwrap_or(IMAGE_IN),
                     ),
                 };
                 wires.push((
@@ -1167,6 +1601,7 @@ impl Workspace {
             .project
             .shaders()
             .map(NodeId::Shader)
+            .chain(self.project.computes().map(NodeId::Compute))
             .chain(self.project.uniforms().map(NodeId::Uniform))
             .chain([NodeId::Output])
             .collect();
@@ -1207,7 +1642,8 @@ impl Workspace {
                         // is how an armed port is put back down
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|view, _: &gpui::MouseDownEvent, _, cx| {
+                            cx.listener(|view, _: &gpui::MouseDownEvent, window, cx| {
+                                window.focus(&view.focus);
                                 if view.armed.take().is_some() {
                                     cx.notify();
                                 }
@@ -1281,6 +1717,16 @@ mod tests {
                 assert!(height >= bottom, "{node} with {count}: {height} < {bottom}");
             }
         }
+    }
+
+    // the figure shares the card's kind line, so it has to stay short at both
+    // ends of what a pass can cost
+    #[test]
+    fn a_pass_reports_its_time_in_milliseconds() {
+        assert_eq!(millis(Duration::from_micros(214)), "0.21 ms");
+        assert_eq!(millis(Duration::ZERO), "0.00 ms");
+        assert_eq!(millis(Duration::from_millis(1250)), "1250.0 ms");
+        assert!(millis(Duration::from_micros(9999)).len() <= 8);
     }
 
     #[test]

@@ -15,4 +15,4 @@ The shader declares these bindings itself, as it does for `Globals` and `Params`
 @group(1) @binding(1) var input1: texture_2d<f32>;
 ```
 
-Group 2 is left for the storage buffers a compute pass will write, so compute extends the layout rather than renumbering it. For the same reason the two blocks at group 0 are already visible to the compute stage, which costs nothing while nothing dispatches.
+Group 2 is left for the storage buffers a compute pass writes, so compute extends the layout rather than renumbering it, and the two blocks at group 0 are visible to the compute stage for the same reason. [0010](0010-buffers-at-group-two.md) takes it up.

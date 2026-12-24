@@ -13,7 +13,7 @@ pub(super) fn checkout_branch() -> Option<String> {
 
 impl Workspace {
     pub(super) fn status_bar(&self, _: &mut Context<'_, Self>) -> Div {
-        let (health, health_color, glyph) = match (&self.diagnostic, self.project.output()) {
+        let (health, health_color, glyph) = match (&self.diagnostic, self.project.output_node()) {
             (Some(_), _) => ("WGSL error", ERROR, "warning"),
             (None, Some(_)) => ("WGSL OK", OK, "check"),
             (None, None) => ("No output", MUTED, "check"),

@@ -2,11 +2,13 @@
 
 mod canvas;
 mod editor;
+mod edits;
 mod files;
 mod inspector;
 mod presets;
 mod properties;
 mod status;
+mod textures;
 mod toolbar;
 mod viewport;
 mod wires;
@@ -24,6 +26,7 @@ use crate::{
 };
 
 pub(crate) use canvas::Link;
+pub(crate) use edits::{BINDING_CONTEXT, Edit, History, KEY_CONTEXT, Redo, Undo};
 pub(crate) use toolbar::Menu;
 
 // surfaces, deepest first
@@ -50,6 +53,10 @@ const OUTPUT_TINT: u32 = 0x31_2a4e;
 const OUTPUT_EDGE: u32 = 0x8b_5cf6;
 const UNIFORM_TINT: u32 = 0x33_305c;
 const UNIFORM_EDGE: u32 = 0x8b_8cf0;
+const COMPUTE_TINT: u32 = 0x3a_3326;
+const COMPUTE_EDGE: u32 = 0xf5_9e0b;
+const TEXTURE_TINT: u32 = 0x24_3340;
+const TEXTURE_EDGE: u32 = 0x60_a5fa;
 
 const UI_FONT: &str = "Inter";
 const MONO_FONT: &str = "JetBrains Mono";
@@ -89,7 +96,7 @@ impl Workspace {
     }
 
     fn runnable(&self) -> Control {
-        if self.file_busy || self.project.output().is_none() {
+        if self.file_busy || self.project.output_node().is_none() {
             Control::Disabled
         } else {
             Control::Active
@@ -119,6 +126,7 @@ fn title_input(
             InputEvent::Change => {
                 let typed = input.read(cx).value().to_string();
                 if workspace.project.set_title(node, &typed) {
+                    workspace.record(Edit::Title(node));
                     cx.notify();
                 }
             }
@@ -141,6 +149,8 @@ fn derived_name(node: NodeId) -> String {
     match node {
         NodeId::Shader(id) => format!("Fragment Shader {id}"),
         NodeId::Uniform(id) => format!("Uniform {id}"),
+        NodeId::Compute(id) => format!("Compute Pass {id}"),
+        NodeId::Texture(id) => format!("Image {id}"),
         NodeId::Output => "Viewport Output".to_owned(),
     }
 }

@@ -6,17 +6,33 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use gpui::{Entity, Pixels, Point, RenderImage, Subscription, Task};
+use gpui::{Entity, FocusHandle, Pixels, Point, RenderImage, Subscription, Task};
 use gpui_component::{input::InputState, slider::SliderState};
 
 use crate::{
     gpu::{Pass, PreviewRenderer},
-    graph::{NodeId, Project, ShaderId, UniformId},
-    ui::{Link, Menu},
+    graph::{NodeId, Project, TextureId, UniformId},
+    ui::{History, Link, Menu},
 };
+
+/// What an Image node's file came back as. Why it failed goes to the banner
+/// the workspace carries, which is where the author asked for the file.
+pub(crate) enum Loaded {
+    Reading,
+    Ready((u32, u32)),
+    Failed,
+}
+
+/// One Image node's file and what reading it came to. Held beside the project
+/// rather than in it, so comparing two projects stays the cheap thing the
+/// unsaved check and the republish both lean on, see ADR 0013.
+pub(crate) struct Imported {
+    pub(crate) path: String,
+    pub(crate) state: Loaded,
+}
 
 /// The Live Preview pane's own toggles.
 #[derive(Default)]
@@ -65,7 +81,7 @@ pub(crate) struct SliderRow {
 }
 
 pub(crate) struct Editor {
-    pub(crate) shader: ShaderId,
+    pub(crate) pass: NodeId,
     pub(crate) input: Entity<InputState>,
     pub(crate) _subscription: Subscription,
 }
@@ -73,6 +89,11 @@ pub(crate) struct Editor {
 pub(crate) struct Workspace {
     pub(crate) project: Project,
     pub(crate) saved_project: Project,
+    /// What each edit left behind, so the graph can be walked back.
+    pub(crate) history: History,
+    /// What holds the keyboard when no text field does, so the graph's own
+    /// undo is reachable without taking ⌘Z away from the editor.
+    pub(crate) focus: FocusHandle,
     pub(crate) path: Option<PathBuf>,
     pub(crate) editor: Option<Editor>,
     pub(crate) selection: Option<Selection>,
@@ -90,6 +111,17 @@ pub(crate) struct Workspace {
     pub(crate) preview_size: (u32, u32),
     pub(crate) readback_bytes: u32,
     pub(crate) diagnostic: Option<String>,
+    /// The pass the diagnostic came from, so the error shows under the source
+    /// that failed rather than under whatever the editor has open.
+    pub(crate) blamed: Option<NodeId>,
+    /// The order the chain was last published in, which is what a failure's
+    /// place in that chain is resolved against.
+    pub(crate) preview_order: Vec<NodeId>,
+    /// What each pass spent on the GPU in the last frame, empty on an adapter
+    /// that cannot time one.
+    pub(crate) timings: BTreeMap<NodeId, Duration>,
+    /// What each Image node's file came back as.
+    pub(crate) images: BTreeMap<TextureId, Imported>,
     // the canvas reports where it was painted so drags can work in its space
     pub(crate) canvas_origin: Rc<Cell<Point<Pixels>>>,
     pub(crate) dragged: Option<(NodeId, Point<Pixels>)>,

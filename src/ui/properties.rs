@@ -2,11 +2,7 @@
 
 use gpui::{Context, Div, SharedString, deferred, div, prelude::*, px, rgb};
 
-use crate::{
-    gpu::PREVIEW_FORMAT,
-    graph::{NodeId, ShaderId},
-    state::Scale,
-};
+use crate::{gpu::PREVIEW_FORMAT, graph::NodeId, state::Scale};
 
 use super::{ACCENT, BORDER, CONTROL, LABEL_SIZE, MUTED, PANEL, TEXT, Workspace};
 
@@ -14,11 +10,14 @@ impl Workspace {
     // choosing a target here is the same rewire as the canvas port dots
     fn target_select(&self, label: String, cx: &mut Context<'_, Self>) -> Div {
         let open = self.panel.target_menu;
-        let connected = self.project.output();
-        let mut choices: Vec<(String, Option<ShaderId>)> = self
+        let connected = self.project.output_node();
+        // a compute pass may feed the Output too, and is shown colour-mapped
+        let mut choices: Vec<(String, Option<NodeId>)> = self
             .project
             .shaders()
-            .map(|shader| (self.node_title(NodeId::Shader(shader)), Some(shader)))
+            .map(NodeId::Shader)
+            .chain(self.project.computes().map(NodeId::Compute))
+            .map(|node| (self.node_title(node), Some(node)))
             .collect();
         choices.push(("None".to_owned(), None));
 
@@ -62,9 +61,15 @@ impl Workspace {
                         .bg(rgb(PANEL))
                         .shadow_lg()
                         .p_1()
-                        .children(choices.into_iter().map(|(name, shader)| {
+                        .children(choices.into_iter().map(|(name, node)| {
+                            // GPUI tracks a pending click by id, and two cards
+                            // may carry the same title
+                            let id = node.map_or_else(
+                                || "target-none".to_owned(),
+                                |node| format!("target-{node}"),
+                            );
                             div()
-                                .id(SharedString::from(name.clone()))
+                                .id(SharedString::from(id))
                                 .flex()
                                 .items_center()
                                 .gap_1p5()
@@ -73,11 +78,11 @@ impl Workspace {
                                 .py_1()
                                 .cursor_pointer()
                                 .hover(|style| style.bg(rgb(BORDER)))
-                                .when(shader == connected, |row| row.text_color(rgb(ACCENT)))
+                                .when(node == connected, |row| row.text_color(rgb(ACCENT)))
                                 .child(name)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.panel.target_menu = false;
-                                    view.wire_output(shader, window, cx);
+                                    view.wire_output(node, window, cx);
                                     cx.notify();
                                 }))
                         })),
@@ -86,10 +91,10 @@ impl Workspace {
     }
 
     pub(super) fn node_properties(&self, cx: &mut Context<'_, Self>) -> Div {
-        let target = self.project.output().map_or_else(
-            || "None".to_owned(),
-            |shader| self.node_title(NodeId::Shader(shader)),
-        );
+        let target = self
+            .project
+            .output_node()
+            .map_or_else(|| "None".to_owned(), |node| self.node_title(node));
         let chip = |label: String, active: bool| {
             div()
                 .rounded_md()

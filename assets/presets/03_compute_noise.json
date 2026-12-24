@@ -1,0 +1,53 @@
+{
+  "version": 4,
+  "name": "Compute Noise Field",
+  "shaders": {},
+  "uniforms": {
+    "1": {
+      "params": [
+        {
+          "name": "frequency",
+          "value": 12.0,
+          "min": 2.0,
+          "max": 48.0
+        }
+      ]
+    }
+  },
+  "computes": {
+    "1": {
+      "source": "struct Globals {\n    time: f32,\n    _pad: f32,\n    resolution: vec2<f32>,\n};\n\nstruct Params {\n    frequency: f32,\n    _pad1: f32,\n    _pad2: f32,\n    _pad3: f32,\n};\n\n@group(0) @binding(0) var<uniform> globals: Globals;\n@group(0) @binding(1) var<uniform> params: Params;\n@group(2) @binding(0) var<storage, read_write> values: array<f32>;\n\n// the preview lays the buffer out in ceil(sqrt(count)) columns, so a 256-wide\n// grid of 65536 values arrives on screen square\nconst GRID: u32 = 256u;\n\nfn hash21(p: vec2<f32>) -> f32 {\n    var p3 = fract(p.xyx * 0.1031);\n    p3 += dot(p3, p3.yzx + 33.33);\n    return fract((p3.x + p3.y) * p3.z);\n}\n\n@compute @workgroup_size(64)\nfn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {\n    let count = arrayLength(&values);\n    if (id.x >= count) {\n        return;\n    }\n    let cell = vec2<f32>(f32(id.x % GRID), f32(id.x / GRID));\n    let uv = cell / f32(GRID);\n    let quantised = floor(uv * params.frequency + vec2<f32>(globals.time * 1.5, 0.0));\n    values[id.x] = hash21(quantised);\n}\n",
+      "elements": 65536
+    }
+  },
+  "edges": [
+    {
+      "from": "uniform:1",
+      "to": "compute:1",
+      "slot": 0
+    },
+    {
+      "from": "compute:1",
+      "to": "output",
+      "slot": 0
+    }
+  ],
+  "positions": {
+    "compute:1": [
+      260.0,
+      110.0
+    ],
+    "uniform:1": [
+      40.0,
+      180.0
+    ],
+    "output": [
+      500.0,
+      140.0
+    ]
+  },
+  "titles": {
+    "compute:1": "2D Value Noise Kernel",
+    "uniform:1": "Field Controls"
+  }
+}

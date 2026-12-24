@@ -4,11 +4,12 @@ use std::{collections::HashMap, sync::Mutex};
 
 use wgpu::{
     BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingType, BlendState,
-    BufferBindingType, BufferSize, ColorTargetState, ColorWrites, Device, ErrorFilter,
-    FragmentState, MultisampleState, PipelineCompilationOptions, PipelineLayout,
-    PipelineLayoutDescriptor, PrimitiveState, RenderPipeline, RenderPipelineDescriptor,
-    SamplerBindingType, ShaderModule, ShaderModuleDescriptor, ShaderSource, ShaderStages,
-    TextureFormat, TextureSampleType, TextureViewDimension, VertexState,
+    BufferBindingType, BufferSize, ColorTargetState, ColorWrites, ComputePipeline,
+    ComputePipelineDescriptor, Device, ErrorFilter, FragmentState, MultisampleState,
+    PipelineCompilationOptions, PipelineLayout, PipelineLayoutDescriptor, PrimitiveState,
+    RenderPipeline, RenderPipelineDescriptor, SamplerBindingType, ShaderModule,
+    ShaderModuleDescriptor, ShaderSource, ShaderStages, TextureFormat, TextureSampleType,
+    TextureViewDimension, VertexState,
 };
 
 use crate::graph::{PAD_PREFIX, PARAMS_MAX, Param, TEXTURES_MAX};
@@ -51,6 +52,11 @@ pub(super) const PARAMS_SIZE: u64 = PARAMS_BYTES as u64;
 // an animated shader asks for the same pipeline 30 times a second
 const CACHE_LIMIT: usize = 32;
 
+/// What a compute pass's dispatch covers when its WGSL does not say.
+const WORKGROUP_DEFAULT: u32 = 64;
+/// The entry point a compute pass declares, the counterpart of `fs_main`.
+pub(crate) const COMPUTE_ENTRY: &str = "cs_main";
+
 #[derive(Clone)]
 pub(super) struct Shader {
     pub(super) pipeline: RenderPipeline,
@@ -58,12 +64,24 @@ pub(super) struct Shader {
     pub(super) animated: bool,
 }
 
+/// A compiled compute pass, with the group width its dispatch is counted in.
+#[derive(Clone)]
+pub(super) struct Kernel {
+    pub(super) pipeline: ComputePipeline,
+    pub(super) animated: bool,
+    pub(super) workgroup: u32,
+}
+
 pub(super) struct Compiler {
     vertex: ShaderModule,
     uniforms: BindGroupLayout,
     inputs: BindGroupLayout,
+    reads: BindGroupLayout,
+    fills: BindGroupLayout,
     layout: PipelineLayout,
+    compute_layout: PipelineLayout,
     compiled: Mutex<HashMap<String, Shader>>,
+    kernels: Mutex<HashMap<String, Kernel>>,
 }
 
 // a uniform block a stage may read, declared or not, see ADR 0005. Compute
@@ -97,6 +115,28 @@ fn texture_entry(binding: u32) -> BindGroupLayoutEntry {
     }
 }
 
+// the buffer a compute pass fills, bound to every pass whether it reaches for
+// one or not, so a pass's own group 2 is there at the address it declares.
+// Each layout names only the stage that uses it: a writable buffer visible to
+// the fragment stage asks for FRAGMENT_WRITABLE_STORAGE, which an adapter can
+// run compute perfectly well without
+fn storage_entry(access: Access) -> BindGroupLayoutEntry {
+    let (visibility, read_only) = match access {
+        Access::Fills => (ShaderStages::COMPUTE, false),
+        Access::Reads => (ShaderStages::FRAGMENT, true),
+    };
+    BindGroupLayoutEntry {
+        binding: BUFFER_BINDING,
+        visibility,
+        ty: BindingType::Buffer {
+            ty: BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: BufferSize::new(4),
+        },
+        count: None,
+    }
+}
+
 impl Compiler {
     pub(super) fn new(device: &Device) -> Self {
         let vertex = device.create_shader_module(ShaderModuleDescriptor {
@@ -122,17 +162,36 @@ impl Compiler {
             label: Some("Rasterloom inputs"),
             entries: &entries,
         });
+        let reads = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Rasterloom buffer read"),
+            entries: &[storage_entry(Access::Reads)],
+        });
+        let fills = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("Rasterloom buffer fill"),
+            entries: &[storage_entry(Access::Fills)],
+        });
         let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Rasterloom preview layout"),
-            bind_group_layouts: &[Some(&uniforms), Some(&inputs)],
+            bind_group_layouts: &[Some(&uniforms), Some(&inputs), Some(&reads)],
+            immediate_size: 0,
+        });
+        // the frames at group 1 go unread by a compute pass, but a bind group
+        // cannot be skipped to reach the buffer at group 2
+        let compute_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("Rasterloom compute layout"),
+            bind_group_layouts: &[Some(&uniforms), Some(&inputs), Some(&fills)],
             immediate_size: 0,
         });
         Self {
             vertex,
             uniforms,
             inputs,
+            reads,
+            fills,
             layout,
+            compute_layout,
             compiled: Mutex::default(),
+            kernels: Mutex::default(),
         }
     }
 
@@ -142,6 +201,60 @@ impl Compiler {
 
     pub(super) fn inputs(&self) -> &BindGroupLayout {
         &self.inputs
+    }
+
+    pub(super) fn reads(&self) -> &BindGroupLayout {
+        &self.reads
+    }
+
+    pub(super) fn fills(&self) -> &BindGroupLayout {
+        &self.fills
+    }
+
+    pub(super) fn compile_compute(&self, device: &Device, source: &str) -> Result<Kernel, String> {
+        if let Some(kernel) = self
+            .kernels
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(source).cloned())
+        {
+            return Ok(kernel);
+        }
+
+        let shader_scope = device.push_error_scope(ErrorFilter::Validation);
+        let module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("Compute Pass"),
+            source: ShaderSource::Wgsl(source.into()),
+        });
+        if let Some(error) = pollster::block_on(shader_scope.pop()) {
+            return Err(error.to_string());
+        }
+
+        let pipeline_scope = device.push_error_scope(ErrorFilter::Validation);
+        let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("Rasterloom compute"),
+            layout: Some(&self.compute_layout),
+            module: &module,
+            entry_point: Some(COMPUTE_ENTRY),
+            compilation_options: PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        if let Some(error) = pollster::block_on(pipeline_scope.pop()) {
+            return Err(error.to_string());
+        }
+
+        let kernel = Kernel {
+            pipeline,
+            animated: binds_globals(source),
+            workgroup: workgroup_size(source)?,
+        };
+        if let Ok(mut cache) = self.kernels.lock() {
+            if cache.len() >= CACHE_LIMIT {
+                cache.clear();
+            }
+            cache.insert(source.to_owned(), kernel.clone());
+        }
+        Ok(kernel)
     }
 
     pub(super) fn compile(
@@ -262,6 +375,63 @@ pub(crate) fn inputs_declaration(slots: &[u8]) -> Option<String> {
     ))
 }
 
+/// The group a compute pass's storage buffer is bound in, kept clear of the
+/// params at group 0 and the frames at group 1.
+pub(super) const BUFFER_GROUP: u32 = 2;
+pub(super) const BUFFER_BINDING: u32 = 0;
+/// What the buffer is called in the WGSL on both sides of the connection.
+pub(crate) const BUFFER_NAME: &str = "values";
+
+/// How a pass reaches the storage buffer: a compute pass fills it, a shader
+/// reading it never writes back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    Fills,
+    Reads,
+}
+
+/// The declaration a pass needs in order to reach the storage buffer, for the
+/// card to copy.
+pub(crate) fn buffer_declaration(access: Access) -> String {
+    let access = match access {
+        Access::Fills => "read_write",
+        Access::Reads => "read",
+    };
+    format!(
+        "@group({BUFFER_GROUP}) @binding({BUFFER_BINDING})          var<storage, {access}> {BUFFER_NAME}: array<f32>;\n"
+    )
+}
+
+/// How many invocations one workgroup covers, which is what the element count
+/// is divided by to dispatch.
+///
+/// Read off the entry point the pipeline was built against rather than the
+/// first compute stage in the module, since a kernel may declare several. A
+/// width an `override` decides is not known here at all, and dispatching the
+/// declared one would either leave values unwritten or run groups that are not
+/// there, so it is refused instead.
+fn workgroup_size(source: &str) -> Result<u32, String> {
+    let Ok(module) = wgpu::naga::front::wgsl::parse_str(source) else {
+        // wgpu already accepted this source, so a parse failure is our bug
+        return Ok(WORKGROUP_DEFAULT);
+    };
+    let Some(entry) = module.entry_points.iter().find(|entry| {
+        entry.stage == wgpu::naga::ShaderStage::Compute && entry.name == COMPUTE_ENTRY
+    }) else {
+        return Ok(WORKGROUP_DEFAULT);
+    };
+    if entry
+        .workgroup_size_overrides
+        .is_some_and(|axes| axes[0].is_some())
+    {
+        return Err(format!(
+            "@workgroup_size must be a literal on x, not an override, \
+             so {COMPUTE_ENTRY} can be dispatched over its elements"
+        ));
+    }
+    Ok(entry.workgroup_size[0].max(1))
+}
+
 // wgpu already accepted this source, so a parse failure is our bug
 fn binds_globals(source: &str) -> bool {
     wgpu::naga::front::wgsl::parse_str(source).is_ok_and(|module| {
@@ -349,6 +519,66 @@ mod tests {
         }
         // a slot asked for twice is declared once, since WGSL would refuse it
         assert_eq!(inputs_declaration(&[1, 1]), inputs_declaration(&[1]));
+    }
+
+    // group 2 is bound to every pass, so the declaration the card copies has
+    // to land at the address the layout holds the buffer at
+    #[test]
+    fn the_buffer_declaration_parses_at_the_binding_it_is_bound_to() {
+        for access in [Access::Fills, Access::Reads] {
+            let declaration = buffer_declaration(access);
+            let module = wgpu::naga::front::wgsl::parse_str(&declaration)
+                .unwrap_or_else(|error| panic!("{error}\n{declaration}"));
+            let bound: Vec<(u32, u32)> = module
+                .global_variables
+                .iter()
+                .filter_map(|(_, variable)| variable.binding.as_ref())
+                .map(|binding| (binding.group, binding.binding))
+                .collect();
+            assert_eq!(bound, vec![(BUFFER_GROUP, BUFFER_BINDING)], "{declaration}");
+            assert!(declaration.contains(BUFFER_NAME), "{declaration}");
+        }
+        assert_ne!(
+            buffer_declaration(Access::Fills),
+            buffer_declaration(Access::Reads),
+            "a shader reading a buffer never writes back to it"
+        );
+    }
+
+    // the dispatch count is derived from this, so a kernel that declares a
+    // width other than the default has to be read rather than assumed
+    #[test]
+    fn a_kernel_dispatches_in_the_groups_it_declares() {
+        let kernel = |width: &str, entry: &str| {
+            format!(
+                "{}@compute @workgroup_size({width})\nfn {entry}() {{ values[0] = 1.0; }}\n",
+                buffer_declaration(Access::Fills)
+            )
+        };
+        assert_eq!(workgroup_size(&kernel("32", COMPUTE_ENTRY)), Ok(32));
+        assert_eq!(workgroup_size(&kernel("256", COMPUTE_ENTRY)), Ok(256));
+        assert_eq!(
+            workgroup_size("@fragment fn fs_main() {}"),
+            Ok(WORKGROUP_DEFAULT),
+            "a pass with no compute stage falls back"
+        );
+
+        // the pipeline runs cs_main, so another stage's width is not the one
+        // the dispatch is counted in
+        let several = format!(
+            "{}\n{}",
+            kernel("8", "helper"),
+            "@compute @workgroup_size(128)\nfn cs_main() { values[1] = 1.0; }\n"
+        );
+        assert_eq!(workgroup_size(&several), Ok(128), "{several}");
+
+        // an override is not known until the pipeline is built, so dispatching
+        // the declared width would be a guess
+        let overridden = format!(
+            "override width: u32 = 64u;\n{}",
+            kernel("width", COMPUTE_ENTRY)
+        );
+        assert!(workgroup_size(&overridden).is_err(), "{overridden}");
     }
 
     #[test]

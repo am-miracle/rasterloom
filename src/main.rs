@@ -14,6 +14,7 @@ use gpui::{
 use gpui_component::{Root, Theme, ThemeMode};
 
 use state::Workspace;
+use ui::{BINDING_CONTEXT, Redo, Undo};
 
 macro_rules! icons {
     ($($name:literal),* $(,)?) => {
@@ -114,7 +115,15 @@ fn main() {
                 }
             });
         });
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            // not inside a text field, where gpui-component already undoes
+            // typing and ⌘Z should go on doing that
+            KeyBinding::new("cmd-z", Undo, Some(BINDING_CONTEXT)),
+            KeyBinding::new("cmd-shift-z", Redo, Some(BINDING_CONTEXT)),
+            KeyBinding::new("ctrl-z", Undo, Some(BINDING_CONTEXT)),
+            KeyBinding::new("ctrl-y", Redo, Some(BINDING_CONTEXT)),
+        ]);
         cx.set_menus(vec![Menu {
             name: "Rasterloom".into(),
             items: vec![MenuItem::action("Quit Rasterloom", Quit)],

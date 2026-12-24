@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use gpui::{AsyncWindowContext, Context, PathPromptOptions, PromptLevel, Window, prelude::*};
 
-use crate::graph::Project;
+use crate::graph::{NodeId, Project};
 
 use super::Workspace;
 
@@ -67,15 +67,21 @@ impl Workspace {
                             workspace.saved_project = project.clone();
                             workspace.project = project;
                             workspace.path = path;
-                            // the fields held for the old graph's cards carry
-                            // its titles, whatever ids the new graph reuses
-                            workspace.selection = None;
-                            workspace.renaming = None;
-                            let shader = workspace
+                            // a graph that replaced another cannot be undone
+                            // back into it
+                            workspace.history.reset(&workspace.project);
+                            // the fields and half-made wires held for the old
+                            // graph's cards are about its nodes, whatever ids
+                            // the new graph reuses
+                            workspace.forget_nodes();
+                            let pass = workspace
                                 .project
-                                .output()
-                                .or_else(|| workspace.project.shaders().next());
-                            workspace.select_shader(shader, window, cx);
+                                .output_node()
+                                .or_else(|| workspace.project.shaders().next().map(NodeId::Shader));
+                            workspace.select_pass(pass, window, cx);
+                            // a reopened graph fills its image slots without
+                            // the author choosing the files again
+                            workspace.read_images(window, cx);
                             workspace.queue_preview(window, cx);
                         }
                         Ok(Some(FileChange::Saved(project, path))) => {
