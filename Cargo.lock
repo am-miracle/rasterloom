@@ -4777,7 +4777,7 @@ checksum = "29c02dfcabcb2d496f41c9cdf9d5a33e115455225c68012e1a98f589e04dbffd"
 
 [[package]]
 name = "rasterloom"
-version = "0.1.0"
+version = "0.7.0"
 dependencies = [
  "gpui",
  "gpui-component",
