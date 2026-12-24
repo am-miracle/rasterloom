@@ -8,11 +8,11 @@ use gpui_component::{
 };
 
 use crate::{
-    graph::{NodeId, Param, ShaderId, UniformId},
+    graph::{NodeId, Param, UniformId},
     state::{Controls, Rename, Selection, SliderRow},
 };
 
-use super::{BORDER, MONO_FONT, MUTED, SMALL_SIZE, Workspace, viewport::Start};
+use super::{BORDER, Edit, MONO_FONT, MUTED, SMALL_SIZE, Workspace, viewport::Start};
 
 // a slider crosses its range in this many positions
 const STEPS: f32 = 200.0;
@@ -40,7 +40,7 @@ fn value_at(param: &Param, fraction: f32) -> f32 {
     param.min + fraction * (param.max - param.min)
 }
 
-pub(super) fn active_node(shader: ShaderId) -> Div {
+pub(super) fn active_node(pass: NodeId) -> Div {
     div()
         .flex()
         .items_center()
@@ -57,7 +57,11 @@ pub(super) fn active_node(shader: ShaderId) -> Div {
                 .flex_1()
                 .truncate()
                 .text_color(rgb(MUTED))
-                .child(format!("fragment-shader-{shader}.wgsl")),
+                .child(match pass {
+                    NodeId::Compute(id) => format!("compute-pass-{id}.wgsl"),
+                    NodeId::Shader(id) => format!("fragment-shader-{id}.wgsl"),
+                    _ => "untitled.wgsl".to_owned(),
+                }),
         )
 }
 
@@ -136,6 +140,7 @@ impl Workspace {
         if self.file_busy || !self.project.add_param(uniform) {
             return;
         }
+        self.record(Edit::Structure);
         self.rebuild_controls(window, cx);
         self.params_changed(uniform, window, cx);
         // a fresh param is called `p3`, so it is added ready to be named
@@ -154,6 +159,7 @@ impl Workspace {
             return;
         }
         self.project.remove_param(uniform, slot);
+        self.record(Edit::Structure);
         self.rebuild_controls(window, cx);
         self.params_changed(uniform, window, cx);
     }
@@ -220,7 +226,9 @@ fn slider_row(
                 let typed = input.read(cx).value().to_string();
                 // a refused name leaves the stored one in place, which is what
                 // marks the field as unusable
-                workspace.project.rename_param(uniform, slot, &typed);
+                if workspace.project.rename_param(uniform, slot, &typed) {
+                    workspace.record(Edit::ParamName(uniform, slot));
+                }
                 cx.notify();
             }
             // a refused name keeps the field open, red, rather than vanishing
@@ -253,6 +261,7 @@ fn slider_row(
             return;
         };
         if workspace.project.set_param_value(uniform, slot, value) {
+            workspace.record(Edit::ParamValue(uniform, slot));
             workspace.params_changed(uniform, window, cx);
         }
     });
@@ -296,7 +305,7 @@ mod tests {
     fn a_slider_reaches_both_ends_of_the_range_it_was_given() {
         let preset =
             Project::parse(include_str!("../../assets/presets/01_animated_plasma.json")).unwrap();
-        let params = preset.params_for(preset.output().unwrap());
+        let params = preset.params_for(NodeId::Shader(preset.output().unwrap()));
         for param in params {
             assert!((value_at(param, 0.0) - param.min).abs() < f32::EPSILON);
             assert!((value_at(param, 1.0) - param.max).abs() < 1.0e-5);

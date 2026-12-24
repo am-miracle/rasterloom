@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -13,8 +14,8 @@ use gpui::{
 };
 
 use crate::{
-    gpu::{Pass, preview_size},
-    graph::{NodeId, Tangle},
+    gpu::{Failure, Pass, Source, Stage, preview_size},
+    graph::{Frame, NodeId, Tangle},
     state::Scale,
 };
 
@@ -65,9 +66,11 @@ impl Workspace {
     pub(super) fn clear_preview(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.preview_task = None;
         self.diagnostic = None;
+        self.blamed = None;
         self.rendering = false;
         self.frame_rate = None;
         self.readback_bytes = 0;
+        self.timings.clear();
         if let Some(frame) = self.frame.take() {
             cx.drop_image(frame, Some(window));
         }
@@ -75,32 +78,94 @@ impl Workspace {
 
     /// What the preview renders, in the order it renders them, published where
     /// a running render can pick it up without the task being replaced.
-    pub(super) fn publish_passes(&self) -> Result<Vec<Pass>, Tangle> {
+    pub(super) fn publish_passes(&mut self) -> Result<Vec<Pass>, Tangle> {
         let order = self.project.passes()?;
         let at: BTreeMap<_, _> = order
             .iter()
             .enumerate()
-            .map(|(index, shader)| (*shader, index))
+            .map(|(index, pass)| (*pass, index))
             .collect();
         let passes: Vec<Pass> = order
             .iter()
-            .map(|shader| Pass {
-                label: self.node_title(NodeId::Shader(*shader)),
-                source: self.project.source(*shader).unwrap_or_default().to_owned(),
-                params: self.project.params_for(*shader).to_vec(),
-                inputs: self
+            .map(|pass| Pass {
+                label: self.node_title(*pass),
+                source: self
                     .project
-                    .inputs(*shader)
-                    .map(|input| input.and_then(|shader| at.get(&shader).copied()))
-                    .collect(),
+                    .pass_source(*pass)
+                    .unwrap_or_default()
+                    .to_owned(),
+                params: self.project.params_for(*pass).to_vec(),
+                stage: self.stage(*pass, &at),
             })
             .collect();
         self.preview_passes.replace(passes.clone());
+        self.preview_order = order;
         Ok(passes)
+    }
+
+    /// What one pass does, with every pass it reads named by its place in the
+    /// order rather than by its node id.
+    fn stage(&self, pass: NodeId, at: &BTreeMap<NodeId, usize>) -> Stage {
+        match pass {
+            NodeId::Compute(compute) => Stage::Compute {
+                elements: self.project.elements(compute),
+            },
+            NodeId::Shader(shader) => Stage::Render {
+                inputs: self
+                    .project
+                    .inputs(shader)
+                    .map(|input| self.source(input, at))
+                    .collect(),
+                buffer: self
+                    .project
+                    .buffer(shader)
+                    .and_then(|from| at.get(&NodeId::Compute(from)).copied()),
+            },
+            NodeId::Uniform(_) | NodeId::Texture(_) | NodeId::Output => Stage::default(),
+        }
+    }
+
+    /// What one texture slot samples: an earlier pass by its place in the
+    /// order, or an imported file by the path it was decoded from.
+    fn source(&self, input: Option<Frame>, at: &BTreeMap<NodeId, usize>) -> Source {
+        match input {
+            Some(Frame::Pass(from)) => at
+                .get(&NodeId::Shader(from))
+                .copied()
+                .map_or(Source::Blank, Source::Pass),
+            Some(Frame::Image(texture)) => self
+                .project
+                .texture_path(texture)
+                .map_or(Source::Blank, |path| Source::Image(PathBuf::from(path))),
+            None => Source::Blank,
+        }
     }
 
     pub(super) fn queue_preview(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
         self.start_preview(Start::Debounced, window, cx);
+    }
+
+    /// Whether the diagnostic in hand is the one to show under this pass.
+    ///
+    /// A failure names the pass it came from, so the error sits under that
+    /// source wherever in the chain it is. One that names no pass — a tangle
+    /// with no cycle to point at, or a GPU that never started — belongs to the
+    /// pass the Output reads, since that is the render that did not happen.
+    pub(super) fn shows_error(&self, pass: NodeId) -> bool {
+        if self.diagnostic.is_none() {
+            return false;
+        }
+        match self.blamed {
+            Some(blamed) => blamed == pass,
+            None => self.project.output_node() == Some(pass),
+        }
+    }
+
+    fn report(&mut self, failure: Option<Failure>) {
+        self.blamed = failure
+            .as_ref()
+            .and_then(|failure| blamed_at(&self.preview_order, failure.at));
+        self.diagnostic = failure.map(|failure| failure.message);
     }
 
     pub(super) fn start_preview(
@@ -116,6 +181,7 @@ impl Workspace {
                 self.preview_task = None;
                 self.rendering = false;
                 self.diagnostic = Some(tangle.to_string());
+                self.blamed = tangle.at();
                 cx.notify();
                 return;
             }
@@ -123,6 +189,8 @@ impl Workspace {
         // hidden: still compile for the diagnostic, but render no frames
         if !self.panel.visible {
             self.frame_rate = None;
+            // nothing is being drawn, so the cards have nothing left to report
+            self.timings.clear();
             self.rendering = false;
             self.preview_task = (!connected.is_empty()).then(|| {
                 let renderer = Arc::clone(&self.renderer);
@@ -134,7 +202,7 @@ impl Workspace {
                         .background_spawn(async move { renderer.validate(&connected) })
                         .await;
                     let _ = workspace.update(cx, |workspace, cx| {
-                        workspace.diagnostic = result.err();
+                        workspace.report(result.err());
                         cx.notify();
                     });
                 })
@@ -178,14 +246,16 @@ impl Workspace {
                             Ok(preview) => {
                                 workspace.preview_size = preview.size;
                                 workspace.readback_bytes = preview.readback_bytes;
+                                workspace.timings =
+                                    timed(&workspace.preview_order, &preview.timings);
                                 if let Some(old) = workspace.frame.replace(Arc::new(preview.image))
                                 {
                                     cx.drop_image(old, Some(window));
                                 }
-                                workspace.diagnostic = None;
+                                workspace.report(None);
                             }
                             // keep the last successful frame when an edit fails
-                            Err(error) => workspace.diagnostic = Some(error),
+                            Err(error) => workspace.report(Some(error)),
                         }
                         workspace.frame_rate = elapsed
                             .filter(|_| animated)
@@ -252,7 +322,7 @@ impl Workspace {
     }
 
     pub(super) fn preview(&self, cx: &mut Context<'_, Self>) -> Div {
-        let output = self.project.output();
+        let output = self.project.output_node();
         let preview = pane(
             "Live Preview",
             "eye",
@@ -313,8 +383,8 @@ impl Workspace {
                             ),
                     )
             }
-            None if output.is_none() => empty("Connect a fragment shader to Output"),
-            None if self.diagnostic.is_some() => empty("The connected shader could not render"),
+            None if output.is_none() => empty("Connect a shader or compute pass to Output"),
+            None if self.diagnostic.is_some() => empty("The connected pass could not render"),
             None => empty("Rendering preview…"),
         };
         let preview = preview
@@ -331,30 +401,87 @@ impl Workspace {
             .when(self.panel.properties, |preview| {
                 preview.child(self.node_properties(cx))
             });
-        preview.when_some(output, |preview, shader| {
-            preview.when(
-                self.editor.as_ref().map(|editor| editor.shader) != Some(shader),
-                |preview| {
-                    preview.children(self.diagnostic.as_ref().map(|error| {
-                        div()
-                            .id("preview-diagnostic")
-                            .max_h(px(145.0))
-                            .overflow_y_scroll()
-                            .p_3()
-                            .bg(rgb(PANEL))
-                            .font_family(MONO_FONT)
-                            .text_color(rgb(ERROR))
-                            .child(error.clone())
-                    }))
-                },
-            )
+        // the editor shows the error under the source that failed; this is
+        // for when that source is not the one open
+        let shown = self
+            .editor
+            .as_ref()
+            .is_some_and(|editor| self.shows_error(editor.pass));
+        preview.when(output.is_some() && !shown, |preview| {
+            preview.children(self.diagnostic.as_ref().map(|error| {
+                div()
+                    .id("preview-diagnostic")
+                    .max_h(px(145.0))
+                    .overflow_y_scroll()
+                    .p_3()
+                    .bg(rgb(PANEL))
+                    .font_family(MONO_FONT)
+                    .text_color(rgb(ERROR))
+                    .child(error.clone())
+            }))
         })
     }
+}
+
+/// The pass a failure came from, resolved against the order the chain was
+/// published in.
+///
+/// The built-in colour map is appended past the end of that order and belongs
+/// to the pass whose buffer it was showing.
+fn blamed_at(order: &[NodeId], at: Option<usize>) -> Option<NodeId> {
+    let at = at?;
+    order.get(at).or_else(|| order.last()).copied()
+}
+
+/// What each pass spent, resolved from the order the chain was published in to
+/// the cards that chain was built from.
+fn timed(order: &[NodeId], spans: &[Duration]) -> BTreeMap<NodeId, Duration> {
+    order.iter().copied().zip(spans.iter().copied()).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // an upstream pass's error used to land under whichever source the editor
+    // had open, because only the Output's own pass showed a diagnostic
+    #[test]
+    fn a_failure_is_resolved_to_the_pass_it_came_from() {
+        let order = [NodeId::Compute(1), NodeId::Shader(2), NodeId::Shader(1)];
+        assert_eq!(blamed_at(&order, Some(0)), Some(NodeId::Compute(1)));
+        assert_eq!(blamed_at(&order, Some(2)), Some(NodeId::Shader(1)));
+        assert_eq!(blamed_at(&order, None), None, "no pass failed");
+        // the colour map is appended past the chain and stands for the pass
+        // whose buffer it shows
+        assert_eq!(blamed_at(&order, Some(3)), Some(NodeId::Shader(1)));
+        assert_eq!(blamed_at(&[], Some(0)), None);
+    }
+
+    #[test]
+    fn each_pass_is_timed_under_the_card_it_ran_for() {
+        let order = [NodeId::Compute(1), NodeId::Shader(1)];
+        let spans = [Duration::from_micros(40), Duration::from_micros(900)];
+        let cards = timed(&order, &spans);
+        assert_eq!(cards.get(&NodeId::Compute(1)), Some(&spans[0]));
+        assert_eq!(cards.get(&NodeId::Shader(1)), Some(&spans[1]));
+        // an adapter that cannot measure a pass leaves every card bare
+        assert!(timed(&order, &[]).is_empty());
+    }
+
+    // two cards may carry the same title, and a title may hold a colon, so the
+    // routing cannot be read back out of the message
+    #[test]
+    fn a_tangle_names_the_pass_it_was_found_at() {
+        assert_eq!(
+            Tangle::Cycle(NodeId::Shader(2)).at(),
+            Some(NodeId::Shader(2))
+        );
+        assert_eq!(
+            Tangle::TooDeep.at(),
+            None,
+            "a long chain blames no one pass"
+        );
+    }
 
     // drives the scheduler over synthetic time, returning the gaps between
     // successive frames and the rate reported for the last of them

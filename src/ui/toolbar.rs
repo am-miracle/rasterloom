@@ -5,10 +5,10 @@ use gpui::{
     prelude::*, px, rgb,
 };
 
-use crate::graph::ShaderId;
+use crate::graph::{NodeId, ShaderId};
 
 use super::{
-    ACCENT, BORDER, CHROME, CONTROL, Control, LABEL_SIZE, MUTED, PANEL, Workspace,
+    ACCENT, BORDER, CHROME, CONTROL, Control, Edit, LABEL_SIZE, MUTED, PANEL, Workspace,
     files::FileAction, icon_button, presets::PRESETS,
 };
 
@@ -22,7 +22,23 @@ impl Workspace {
         } else {
             Control::Disabled
         };
+        // the Output reads a compute pass as readily as a shader
+        let pass = self.selected_pass();
+        let on_pass = if pass.is_some() {
+            Control::Active
+        } else {
+            Control::Disabled
+        };
         let always = Control::Active;
+        let enabled = |on: bool| {
+            if on {
+                Control::Active
+            } else {
+                Control::Disabled
+            }
+        };
+        let on_undo = enabled(self.history.can_undo());
+        let on_redo = enabled(self.history.can_redo());
         match menu {
             Menu::File => vec![
                 ("New", Action::File(FileAction::New), always),
@@ -31,8 +47,12 @@ impl Workspace {
                 ("Quit", Action::Quit, always),
             ],
             Menu::Edit => vec![
+                ("Undo", Action::Undo, on_undo),
+                ("Redo", Action::Redo, on_redo),
                 ("Add Fragment Shader", Action::AddShader, always),
+                ("Add Compute Pass", Action::AddCompute, always),
                 ("Add Uniform Node", Action::AddUniform, always),
+                ("Add Image Node", Action::AddTexture, always),
                 (
                     "Remove Selected Shader",
                     Action::RemoveShader(selected),
@@ -46,11 +66,7 @@ impl Workspace {
                 .map(|(label, source)| (*label, Action::File(FileAction::Preset(source)), always))
                 .collect(),
             Menu::Graph => vec![
-                (
-                    "Connect Selected to Output",
-                    Action::Connect(selected),
-                    on_shader,
-                ),
+                ("Connect Selected to Output", Action::Connect(pass), on_pass),
                 ("Disconnect Output", Action::Connect(None), always),
                 ("Reset Node Layout", Action::ResetLayout, always),
                 ("Reset Zoom", Action::ResetZoom, always),
@@ -63,17 +79,22 @@ impl Workspace {
         match action {
             Action::File(file) => self.file_action(file, window, cx),
             Action::AddShader => self.add_shader(window, cx),
+            Action::AddCompute => self.add_compute(window, cx),
             Action::AddUniform => self.add_uniform(window, cx),
+            Action::AddTexture => self.add_texture(window, cx),
             Action::RemoveShader(Some(shader)) => self.remove_shader(shader, window, cx),
-            Action::Connect(shader) => self.wire_output(shader, window, cx),
+            Action::Connect(pass) => self.wire_output(pass, window, cx),
             Action::ResetLayout => {
                 self.project.clear_positions();
+                self.record(Edit::Structure);
                 cx.notify();
             }
             Action::ResetZoom => {
                 self.zoom = 1.0;
                 cx.notify();
             }
+            Action::Undo => self.undo(window, cx),
+            Action::Redo => self.redo(window, cx),
             Action::RemoveShader(None) => cx.notify(),
             // an unsaved graph prompts first
             Action::Quit => {
@@ -267,10 +288,14 @@ impl Menu {
 #[derive(Clone, Copy)]
 enum Action {
     File(FileAction),
+    Undo,
+    Redo,
     AddShader,
+    AddCompute,
     AddUniform,
+    AddTexture,
     RemoveShader(Option<ShaderId>),
-    Connect(Option<ShaderId>),
+    Connect(Option<NodeId>),
     ResetLayout,
     ResetZoom,
     Quit,

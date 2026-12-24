@@ -6,11 +6,25 @@ use std::{
     path::Path,
 };
 
+use std::path::PathBuf;
+
 use super::model::{Project, VERSION};
 
 impl Project {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
-        Self::validate(serde_json::from_slice(&fs::read(path)?)?)
+        let mut project = Self::validate(serde_json::from_slice(&fs::read(path)?)?)?;
+        // a project file names its images beside itself; the running app wants
+        // them wherever it was started from, so they are resolved on the way in
+        // and made relative again on the way out
+        if let Some(base) = parent(path) {
+            for stored in project.texture_paths_mut() {
+                let path = PathBuf::from(&stored);
+                if path.is_relative() {
+                    *stored = base.join(path).to_string_lossy().into_owned();
+                }
+            }
+        }
+        Ok(project)
     }
 
     pub(crate) fn parse(source: &str) -> io::Result<Self> {
@@ -37,11 +51,23 @@ impl Project {
             return Err(io::Error::new(io::ErrorKind::InvalidData, problem));
         }
         // write beside the project so the final rename is atomic
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty());
+        let parent = parent(path);
+        // relative to the project wherever it can be, so a graph and its images
+        // move together
+        let mut portable = self.clone();
+        if let Some(base) = parent {
+            for stored in portable.texture_paths_mut() {
+                if let Some(beside) = PathBuf::from(&stored)
+                    .strip_prefix(base)
+                    .ok()
+                    .map(|relative| relative.to_string_lossy().into_owned())
+                {
+                    *stored = beside;
+                }
+            }
+        }
         let mut file = tempfile::NamedTempFile::new_in(parent.unwrap_or(Path::new(".")))?;
-        serde_json::to_writer_pretty(&mut file, self)?;
+        serde_json::to_writer_pretty(&mut file, &portable)?;
         file.write_all(b"\n")?;
         file.as_file().sync_all()?;
         file.persist(path)?;
@@ -49,10 +75,17 @@ impl Project {
     }
 }
 
+/// The directory a project file sits in, which is what its image paths are
+/// stored relative to.
+fn parent(path: &Path) -> Option<&Path> {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::model::NodeId;
+    use crate::graph::model::{Frame, NodeId};
 
     #[test]
     fn round_trips_the_connected_shader_and_its_invalid_draft() {
@@ -69,6 +102,41 @@ mod tests {
         assert_eq!(reopened, project);
         assert_eq!(reopened.source(second), Some(draft));
         assert_eq!(reopened.output(), Some(second));
+    }
+
+    // a graph and the images beside it move together, so the file stores the
+    // way there from itself rather than from whoever saved it
+    #[test]
+    fn an_image_beside_the_project_is_stored_relative_to_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("graph.json");
+        let beside = directory.path().join("noise.png");
+        let elsewhere = PathBuf::from("/tmp/rasterloom-elsewhere.png");
+        let mut project = Project::new();
+        let near = project.add_texture().unwrap();
+        let far = project.add_texture().unwrap();
+        assert!(project.set_texture_path(near, Some(beside.to_string_lossy().into_owned())));
+        assert!(project.set_texture_path(far, Some(elsewhere.to_string_lossy().into_owned())));
+        project.save(&path).unwrap();
+
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("\"noise.png\""), "{written}");
+        assert!(
+            written.contains(&elsewhere.to_string_lossy().into_owned()),
+            "a file somewhere else keeps its own path: {written}"
+        );
+
+        let reopened = Project::open(&path).unwrap();
+        assert_eq!(
+            reopened.texture_path(near).map(PathBuf::from),
+            Some(beside),
+            "the way back to the image is resolved on the way in"
+        );
+        assert_eq!(
+            reopened.texture_path(far).map(PathBuf::from),
+            Some(elsewhere)
+        );
+        assert_eq!(reopened, project, "the round trip is lossless");
     }
 
     #[test]
@@ -121,7 +189,54 @@ mod tests {
         )
         .unwrap();
         assert_eq!(project.output(), Some(1));
-        assert_eq!(project.passes(), Ok(vec![1]));
+        assert_eq!(project.passes(), Ok(vec![NodeId::Shader(1)]));
+    }
+
+    // version 4 only added compute nodes a version 3 file never held
+    #[test]
+    fn the_compute_preset_shows_the_buffer_its_kernel_fills() {
+        let preset = include_str!("../../assets/presets/03_compute_noise.json");
+        let project = Project::parse(preset).unwrap();
+        assert_eq!(project.name(), Some("Compute Noise Field"));
+        assert_eq!(
+            project.passes(),
+            Ok(vec![NodeId::Compute(1)]),
+            "the kernel is the only pass, coloured in by the preview"
+        );
+        // a square grid, so the preview's sqrt layout puts it on screen as written
+        assert_eq!(project.elements(1), 256 * 256);
+        assert_eq!(project.attached(NodeId::Compute(1)), Some(1));
+    }
+
+    #[test]
+    fn a_version_3_project_opens_as_version_4() {
+        let project = Project::parse(
+            r#"{
+                "version": 3,
+                "shaders": { "1": "@fragment\nfn fs_main() {}\n" },
+                "edges": [{ "from": "shader:1", "to": "output" }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(project.version, VERSION, "it was written back as current");
+        assert_eq!(project.computes().count(), 0);
+        assert_eq!(project.passes(), Ok(vec![NodeId::Shader(1)]));
+    }
+
+    #[test]
+    fn a_compute_pass_survives_the_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("graph.json");
+        let mut project = Project::new();
+        let compute = project.add_compute().unwrap();
+        assert!(project.set_elements(compute, 256));
+        assert!(project.set_buffer(1, Some(compute)));
+        project.save(&path).unwrap();
+
+        let reopened = Project::open(&path).unwrap();
+        assert_eq!(reopened, project);
+        assert_eq!(reopened.elements(compute), 256);
+        assert_eq!(reopened.buffer(1), Some(compute));
     }
 
     #[test]
@@ -141,10 +256,22 @@ mod tests {
         let preset = include_str!("../../assets/presets/02_blur_chain.json");
         let project = Project::parse(preset).unwrap();
         assert_eq!(project.name(), Some("Multi-Pass Blur Chain"));
-        assert_eq!(project.passes(), Ok(vec![1, 2]), "the rings render first");
-        assert_eq!(project.input(2, 1), Some(1), "the blur reads slot 1");
-        assert_eq!(project.attached(2), Some(1), "the radius feeds the blur");
-        assert_eq!(project.params_for(2).len(), 1);
+        assert_eq!(
+            project.passes(),
+            Ok(vec![NodeId::Shader(1), NodeId::Shader(2)]),
+            "the rings render first"
+        );
+        assert_eq!(
+            project.input(2, 1),
+            Some(Frame::Pass(1)),
+            "the blur reads slot 1"
+        );
+        assert_eq!(
+            project.attached(NodeId::Shader(2)),
+            Some(1),
+            "the radius feeds the blur"
+        );
+        assert_eq!(project.params_for(NodeId::Shader(2)).len(), 1);
 
         // and it is written back exactly as it is bundled, so loading a preset
         // and saving it is not an edit

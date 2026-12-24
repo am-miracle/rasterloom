@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use super::topo::{self, Tangle};
 
-pub(super) const VERSION: u32 = 3;
+pub(super) const VERSION: u32 = 5;
 const GRADIENT: &str = r"@fragment
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let blue = vec3<f32>(0.18, 0.40, 0.95);
@@ -24,6 +24,10 @@ pub(crate) type ShaderId = u64;
 
 pub(crate) type UniformId = u64;
 
+pub(crate) type ComputeId = u64;
+
+pub(crate) type TextureId = u64;
+
 pub(crate) type Position = [f32; 2];
 
 // the Params block holds this many f32 slots, see ADR 0007
@@ -36,6 +40,28 @@ pub(crate) const TEXTURES_MAX: u8 = 4;
 /// an unbounded number of renders a frame.
 pub(crate) const PASSES_MAX: usize = 8;
 
+/// The slot a compute pass's buffer arrives on, past the texture slots.
+pub(crate) const BUFFER_SLOT: u8 = TEXTURES_MAX + 1;
+
+/// How many values a compute pass's buffer may hold. Four bytes each, so the
+/// largest is four megabytes, and the dispatch that fills it is bounded.
+pub(crate) const ELEMENTS_MAX: u32 = 1 << 20;
+
+const ELEMENTS_DEFAULT: u32 = 4096;
+
+const COMPUTE: &str = r"@group(2) @binding(0) var<storage, read_write> values: array<f32>;
+
+@compute @workgroup_size(64)
+fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let count = arrayLength(&values);
+    if (id.x >= count) {
+        return;
+    }
+    let at = f32(id.x) / f32(count);
+    values[id.x] = fract(sin(at * 97.0) * 43758.5453);
+}
+";
+
 const OUTPUT_AT: Position = [360.0, 150.0];
 
 // generated padding takes these member names, so a param cannot
@@ -46,6 +72,8 @@ pub(crate) const PAD_PREFIX: &str = "_pad";
 pub(crate) enum NodeId {
     Shader(ShaderId),
     Uniform(UniformId),
+    Compute(ComputeId),
+    Texture(TextureId),
     Output,
 }
 
@@ -54,6 +82,8 @@ impl fmt::Display for NodeId {
         match self {
             Self::Shader(id) => write!(formatter, "shader:{id}"),
             Self::Uniform(id) => write!(formatter, "uniform:{id}"),
+            Self::Compute(id) => write!(formatter, "compute:{id}"),
+            Self::Texture(id) => write!(formatter, "texture:{id}"),
             Self::Output => formatter.write_str("output"),
         }
     }
@@ -72,6 +102,12 @@ impl FromStr for NodeId {
         }
         if let Some(id) = text.strip_prefix("uniform:") {
             return id.parse().map(Self::Uniform).map_err(|_| unknown());
+        }
+        if let Some(id) = text.strip_prefix("compute:") {
+            return id.parse().map(Self::Compute).map_err(|_| unknown());
+        }
+        if let Some(id) = text.strip_prefix("texture:") {
+            return id.parse().map(Self::Texture).map_err(|_| unknown());
         }
         // version 1 keyed positions by bare shader id
         text.parse().map(Self::Shader).map_err(|_| unknown())
@@ -117,6 +153,57 @@ pub(crate) struct Param {
     pub(crate) value: f32,
     pub(crate) min: f32,
     pub(crate) max: f32,
+}
+
+/// A Compute node: WGSL that fills a storage buffer, and how many values that
+/// buffer holds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Compute {
+    source: String,
+    elements: u32,
+}
+
+impl Compute {
+    fn problem(&self) -> Option<String> {
+        if self.elements == 0 {
+            return Some("fills a buffer with no values in it".to_owned());
+        }
+        if self.elements > ELEMENTS_MAX {
+            return Some(format!("asks for more than {ELEMENTS_MAX} values"));
+        }
+        None
+    }
+}
+
+/// An Image node: a file on disk whose pixels arrive on a shader's texture
+/// slot. The path is what is saved; the pixels are decoded and cached outside
+/// the project
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Texture {
+    /// Where the file is, relative to the project file where it can be. A node
+    /// the author has not chosen a file for yet holds nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+}
+
+/// What arrives on a shader's texture slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Frame {
+    /// Another pass's rendered frame.
+    Pass(ShaderId),
+    /// An imported image.
+    Image(TextureId),
+}
+
+impl Frame {
+    /// The pass behind this frame, if a pass is what draws it. An image is
+    /// already pixels, so it is no pass and orders nothing.
+    pub(crate) fn pass(self) -> Option<ShaderId> {
+        match self {
+            Self::Pass(shader) => Some(shader),
+            Self::Image(_) => None,
+        }
+    }
 }
 
 /// A Uniform node: the params a connected shader reads at binding 1.
@@ -167,6 +254,10 @@ pub(crate) struct Project {
     #[serde(default)]
     uniforms: BTreeMap<UniformId, Uniform>,
     #[serde(default)]
+    computes: BTreeMap<ComputeId, Compute>,
+    #[serde(default)]
+    textures: BTreeMap<TextureId, Texture>,
+    #[serde(default)]
     edges: Vec<Edge>,
     #[serde(default)]
     positions: BTreeMap<NodeId, Position>,
@@ -186,6 +277,8 @@ impl Project {
             name: None,
             shaders: BTreeMap::from([(1, GRADIENT.to_owned())]),
             uniforms: BTreeMap::new(),
+            computes: BTreeMap::new(),
+            textures: BTreeMap::new(),
             edges: Vec::new(),
             positions: BTreeMap::new(),
             titles: BTreeMap::new(),
@@ -196,8 +289,6 @@ impl Project {
         project
     }
 
-    /// Fold what version 1 stored in its own fields into the graph's edges and
-    /// positions, so the rest of the app only ever sees the current shape.
     pub(super) fn upgrade(&mut self) {
         if let Some(shader) = self.output.take() {
             // unfiltered: a dangling connection is for `problem` to report
@@ -216,6 +307,11 @@ impl Project {
                 return Some(format!("Uniform {id} {problem}"));
             }
         }
+        for (id, compute) in &self.computes {
+            if let Some(problem) = compute.problem() {
+                return Some(format!("Compute {id} {problem}"));
+            }
+        }
         let mut sinks = BTreeSet::new();
         let mut sources = BTreeSet::new();
         for edge in &self.edges {
@@ -224,13 +320,18 @@ impl Project {
                 return Some(format!("{from} is connected to {to}, which is missing"));
             }
             let slots = match (from, to) {
-                (NodeId::Shader(_), NodeId::Output) | (NodeId::Uniform(_), NodeId::Shader(_)) => {
-                    0..=0
-                }
+                // the Output shows a rendered frame, or a buffer coloured in
+                (NodeId::Shader(_) | NodeId::Compute(_), NodeId::Output)
+                // and both kinds of pass read the same Params block
+                | (NodeId::Uniform(_), NodeId::Shader(_) | NodeId::Compute(_)) => 0..=0,
                 // a shader samples another's frame on one of its texture slots
                 (NodeId::Shader(source), NodeId::Shader(sink)) if source != sink => {
                     1..=TEXTURES_MAX
                 }
+                // an imported image arrives on the same slots, already drawn
+                (NodeId::Texture(_), NodeId::Shader(_)) => 1..=TEXTURES_MAX,
+                // a buffer arrives past them, as a buffer and not a frame
+                (NodeId::Compute(_), NodeId::Shader(_)) => BUFFER_SLOT..=BUFFER_SLOT,
                 _ => return Some(format!("{from} cannot be connected to {to}")),
             };
             if !slots.contains(&slot) {
@@ -239,9 +340,8 @@ impl Project {
             if !sinks.insert(edge.sink()) {
                 return Some(format!("two connections feed {to}"));
             }
-            // one Params block, so one shader, see ADR 0007
             if matches!(from, NodeId::Uniform(_)) && !sources.insert(from) {
-                return Some(format!("{from} feeds more than one shader"));
+                return Some(format!("{from} feeds more than one pass"));
             }
         }
         // an order to execute the passes in is the last thing a graph needs
@@ -255,6 +355,8 @@ impl Project {
         match node {
             NodeId::Shader(id) => self.shaders.contains_key(&id),
             NodeId::Uniform(id) => self.uniforms.contains_key(&id),
+            NodeId::Compute(id) => self.computes.contains_key(&id),
+            NodeId::Texture(id) => self.textures.contains_key(&id),
             NodeId::Output => true,
         }
     }
@@ -281,10 +383,10 @@ impl Project {
         }
     }
 
-    /// The params a shader reads at binding 1, empty unless a Uniform node is
+    /// The params a pass reads at binding 1, empty unless a Uniform node is
     /// connected to it.
-    pub(crate) fn params_for(&self, shader: ShaderId) -> &[Param] {
-        self.attached(shader)
+    pub(crate) fn params_for(&self, pass: NodeId) -> &[Param] {
+        self.attached(pass)
             .map_or(&[], |uniform| self.params(uniform))
     }
 
@@ -315,63 +417,70 @@ impl Project {
         self.remove_node(NodeId::Uniform(uniform));
     }
 
-    pub(crate) fn attached(&self, shader: ShaderId) -> Option<UniformId> {
-        match self.edge_into((NodeId::Shader(shader), 0)) {
-            Some(NodeId::Uniform(id)) => Some(id),
+    /// The Uniform node feeding a pass, whether it renders or computes.
+    pub(crate) fn attached(&self, pass: NodeId) -> Option<UniformId> {
+        match self.edge_into((pass, 0)) {
+            Some(NodeId::Uniform(id)) if matches!(pass, NodeId::Shader(_) | NodeId::Compute(_)) => {
+                Some(id)
+            }
             _ => None,
         }
     }
 
-    /// The shader a Uniform node feeds. One block holds binding 1, so a
-    /// uniform has at most one of these.
-    pub(crate) fn uniform_target(&self, uniform: UniformId) -> Option<ShaderId> {
+    /// The pass a Uniform node feeds. One block holds binding 1, so a uniform
+    /// has at most one of these.
+    pub(crate) fn uniform_target(&self, uniform: UniformId) -> Option<NodeId> {
         self.edges.iter().find_map(|edge| match *edge {
             Edge {
                 from: NodeId::Uniform(id),
-                to: NodeId::Shader(shader),
+                to: pass @ (NodeId::Shader(_) | NodeId::Compute(_)),
                 ..
-            } if id == uniform => Some(shader),
+            } if id == uniform => Some(pass),
             _ => None,
         })
     }
 
-    pub(crate) fn attach(&mut self, shader: ShaderId, uniform: Option<UniformId>) {
+    pub(crate) fn attach(&mut self, pass: NodeId, uniform: Option<UniformId>) {
+        if !matches!(pass, NodeId::Shader(_) | NodeId::Compute(_)) || !self.contains(pass) {
+            return;
+        }
         let from = uniform
             .filter(|id| self.uniforms.contains_key(id))
             .map(NodeId::Uniform);
-        // a uniform feeds one shader, so take it off the one it was feeding
+        // a uniform feeds one pass, so take it off the one it was feeding
         if let Some(NodeId::Uniform(id)) = from
             && let Some(previous) = self.uniform_target(id)
         {
-            self.set_edge((NodeId::Shader(previous), 0), None);
+            self.set_edge((previous, 0), None);
         }
-        self.set_edge((NodeId::Shader(shader), 0), from);
+        self.set_edge((pass, 0), from);
     }
 
-    /// The shader whose frame arrives on one of a shader's texture slots.
-    pub(crate) fn input(&self, shader: ShaderId, slot: u8) -> Option<ShaderId> {
+    /// What arrives on one of a shader's texture slots: another pass's frame,
+    /// or an imported image.
+    pub(crate) fn input(&self, shader: ShaderId, slot: u8) -> Option<Frame> {
+        if !(1..=TEXTURES_MAX).contains(&slot) {
+            return None;
+        }
         match self.edge_into((NodeId::Shader(shader), slot)) {
-            Some(NodeId::Shader(id)) if slot != 0 => Some(id),
+            Some(NodeId::Shader(id)) => Some(Frame::Pass(id)),
+            Some(NodeId::Texture(id)) => Some(Frame::Image(id)),
             _ => None,
         }
     }
 
     /// Every texture slot of a shader, connected or not, in slot order.
-    pub(crate) fn inputs(&self, shader: ShaderId) -> impl Iterator<Item = Option<ShaderId>> + '_ {
+    pub(crate) fn inputs(&self, shader: ShaderId) -> impl Iterator<Item = Option<Frame>> + '_ {
         (1..=TEXTURES_MAX).map(move |slot| self.input(shader, slot))
     }
 
-    /// Feed one shader's frame into another's texture slot, or clear the slot.
-    ///
-    /// Refuses a slot a shader does not have, a shader reading itself, and a
-    /// connection that would leave the graph with no order to run in, so a
-    /// tangle cannot be built one click at a time.
-    pub(crate) fn set_input(&mut self, shader: ShaderId, slot: u8, from: Option<ShaderId>) -> bool {
+    /// Feed one shader's frame into another's texture slot, or clear the slot
+    pub(crate) fn set_input(&mut self, shader: ShaderId, slot: u8, from: Option<Frame>) -> bool {
         if !(1..=TEXTURES_MAX).contains(&slot) || !self.shaders.contains_key(&shader) {
             return false;
         }
         let source = match from {
-            Some(source) => {
+            Some(Frame::Pass(source)) => {
                 if source == shader
                     || !self.shaders.contains_key(&source)
                     || topo::depends_on(self, source, shader)
@@ -380,6 +489,11 @@ impl Project {
                 }
                 Some(NodeId::Shader(source))
             }
+            // an image draws nothing, so it can close no loop
+            Some(Frame::Image(texture)) if self.textures.contains_key(&texture) => {
+                Some(NodeId::Texture(texture))
+            }
+            Some(Frame::Image(_)) => return false,
             None => None,
         };
         if self.input(shader, slot) == from {
@@ -390,8 +504,7 @@ impl Project {
     }
 
     /// The shaders the preview renders, each one before whatever reads it.
-    /// Empty when nothing is connected to the Output.
-    pub(crate) fn passes(&self) -> Result<Vec<ShaderId>, Tangle> {
+    pub(crate) fn passes(&self) -> Result<Vec<NodeId>, Tangle> {
         topo::order(self)
     }
 
@@ -576,18 +689,185 @@ impl Project {
             .retain(|edge| edge.from != node && edge.to != node);
     }
 
+    /// What the Output is showing: a shader's frame, or a compute pass's
+    /// buffer coloured in.
+    pub(crate) fn output_node(&self) -> Option<NodeId> {
+        self.edge_into((NodeId::Output, 0))
+    }
+
+    /// The shader the Output shows, if a shader is what it is showing. The app
+    /// itself reads `output_node`, since a compute pass may be there instead.
+    #[cfg(test)]
     pub(crate) fn output(&self) -> Option<ShaderId> {
-        match self.edge_into((NodeId::Output, 0)) {
-            Some(NodeId::Shader(id)) => Some(id),
-            _ => None,
+        match self.output_node()? {
+            NodeId::Shader(id) => Some(id),
+            NodeId::Uniform(_) | NodeId::Compute(_) | NodeId::Texture(_) | NodeId::Output => None,
         }
     }
 
     pub(crate) fn connect(&mut self, shader: Option<ShaderId>) {
-        let from = shader
-            .filter(|id| self.shaders.contains_key(id))
-            .map(NodeId::Shader);
+        self.connect_node(shader.map(NodeId::Shader));
+    }
+
+    pub(crate) fn connect_node(&mut self, pass: Option<NodeId>) {
+        let from = pass.filter(|node| {
+            matches!(node, NodeId::Shader(_) | NodeId::Compute(_)) && self.contains(*node)
+        });
         self.set_edge((NodeId::Output, 0), from);
+    }
+
+    pub(crate) fn computes(&self) -> impl Iterator<Item = ComputeId> + '_ {
+        self.computes.keys().copied()
+    }
+
+    pub(crate) fn add_compute(&mut self) -> Option<ComputeId> {
+        let id = self
+            .computes
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)?;
+        self.computes.insert(
+            id,
+            Compute {
+                source: COMPUTE.to_owned(),
+                elements: ELEMENTS_DEFAULT,
+            },
+        );
+        Some(id)
+    }
+
+    pub(crate) fn remove_compute(&mut self, compute: ComputeId) {
+        self.computes.remove(&compute);
+        self.remove_node(NodeId::Compute(compute));
+    }
+
+    pub(crate) fn compute_source(&self, compute: ComputeId) -> Option<&str> {
+        self.computes.get(&compute).map(|pass| pass.source.as_str())
+    }
+
+    pub(crate) fn set_compute_source(&mut self, compute: ComputeId, source: String) -> bool {
+        let Some(pass) = self.computes.get_mut(&compute) else {
+            return false;
+        };
+        if pass.source == source {
+            return false;
+        }
+        pass.source = source;
+        true
+    }
+
+    /// How many values a compute pass's buffer holds, which is also what its
+    /// dispatch covers.
+    pub(crate) fn elements(&self, compute: ComputeId) -> u32 {
+        self.computes
+            .get(&compute)
+            .map_or(ELEMENTS_DEFAULT, |pass| pass.elements)
+    }
+
+    pub(crate) fn set_elements(&mut self, compute: ComputeId, elements: u32) -> bool {
+        let Some(pass) = self.computes.get_mut(&compute) else {
+            return false;
+        };
+        let elements = elements.clamp(1, ELEMENTS_MAX);
+        if pass.elements == elements {
+            return false;
+        }
+        pass.elements = elements;
+        true
+    }
+
+    /// The WGSL a pass runs, whether it renders or computes.
+    pub(crate) fn pass_source(&self, pass: NodeId) -> Option<&str> {
+        match pass {
+            NodeId::Shader(shader) => self.source(shader),
+            NodeId::Compute(compute) => self.compute_source(compute),
+            NodeId::Uniform(_) | NodeId::Texture(_) | NodeId::Output => None,
+        }
+    }
+
+    pub(crate) fn set_pass_source(&mut self, pass: NodeId, source: String) -> bool {
+        match pass {
+            NodeId::Shader(shader) => self.set_source(shader, source),
+            NodeId::Compute(compute) => self.set_compute_source(compute, source),
+            NodeId::Uniform(_) | NodeId::Texture(_) | NodeId::Output => false,
+        }
+    }
+
+    pub(crate) fn textures(&self) -> impl Iterator<Item = TextureId> + '_ {
+        self.textures.keys().copied()
+    }
+
+    pub(crate) fn add_texture(&mut self) -> Option<TextureId> {
+        let id = self
+            .textures
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)?;
+        self.textures.insert(id, Texture::default());
+        Some(id)
+    }
+
+    pub(crate) fn remove_texture(&mut self, texture: TextureId) {
+        self.textures.remove(&texture);
+        self.remove_node(NodeId::Texture(texture));
+    }
+
+    /// The file an Image node reads, as the project stores it.
+    pub(crate) fn texture_path(&self, texture: TextureId) -> Option<&str> {
+        self.textures.get(&texture)?.path.as_deref()
+    }
+
+    pub(crate) fn set_texture_path(&mut self, texture: TextureId, path: Option<String>) -> bool {
+        let Some(node) = self.textures.get_mut(&texture) else {
+            return false;
+        };
+        let path = path.filter(|path| !path.is_empty());
+        if node.path == path {
+            return false;
+        }
+        node.path = path;
+        true
+    }
+
+    /// Every file the graph's Image nodes read, so what was decoded for a file
+    /// no node names any more can be let go.
+    pub(crate) fn texture_paths(&self) -> impl Iterator<Item = &str> + '_ {
+        self.textures
+            .values()
+            .filter_map(|node| node.path.as_deref())
+    }
+
+    /// Every Image node's path, to be rewritten between the form a file
+    /// stores and the form the running app resolves, see `io`.
+    pub(super) fn texture_paths_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        self.textures
+            .values_mut()
+            .filter_map(|node| node.path.as_mut())
+    }
+
+    /// The compute pass whose buffer a shader reads.
+    pub(crate) fn buffer(&self, shader: ShaderId) -> Option<ComputeId> {
+        match self.edge_into((NodeId::Shader(shader), BUFFER_SLOT)) {
+            Some(NodeId::Compute(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_buffer(&mut self, shader: ShaderId, from: Option<ComputeId>) -> bool {
+        if !self.shaders.contains_key(&shader) || self.buffer(shader) == from {
+            return false;
+        }
+        let source = match from {
+            Some(compute) if self.computes.contains_key(&compute) => Some(NodeId::Compute(compute)),
+            Some(_) => return false,
+            None => None,
+        };
+        self.set_edge((NodeId::Shader(shader), BUFFER_SLOT), source);
+        true
     }
 }
 
@@ -597,6 +877,8 @@ fn default_position(node: NodeId) -> Position {
     match node {
         NodeId::Shader(id) => [40.0 + 14.0 * step(id), 40.0 + 104.0 * step(id)],
         NodeId::Uniform(id) => [24.0 + 14.0 * step(id), 320.0 + 92.0 * step(id)],
+        NodeId::Compute(id) => [180.0 + 14.0 * step(id), 200.0 + 96.0 * step(id)],
+        NodeId::Texture(id) => [200.0 + 14.0 * step(id), 400.0 + 92.0 * step(id)],
         NodeId::Output => OUTPUT_AT,
     }
 }
@@ -732,15 +1014,15 @@ mod tests {
         let mut project = Project::new();
         let second = project.add_shader().unwrap();
         assert!(
-            project.set_input(second, 1, Some(1)),
+            project.set_input(second, 1, Some(Frame::Pass(1))),
             "slot 1 takes a frame"
         );
-        assert_eq!(project.input(second, 1), Some(1));
+        assert_eq!(project.input(second, 1), Some(Frame::Pass(1)));
         assert!(project.problem().is_none(), "{:?}", project.problem());
 
         // slot 0 is the Params block, so a frame cannot arrive there
-        assert!(!project.set_input(second, 0, Some(1)));
-        assert!(!project.set_input(second, TEXTURES_MAX + 1, Some(1)));
+        assert!(!project.set_input(second, 0, Some(Frame::Pass(1))));
+        assert!(!project.set_input(second, TEXTURES_MAX + 1, Some(Frame::Pass(1))));
         for slot in [0, TEXTURES_MAX + 1] {
             let mut forced = Project::new();
             let sink = forced.add_shader().unwrap();
@@ -753,16 +1035,72 @@ mod tests {
         assert!(itself.problem().is_some(), "a shader cannot read itself");
     }
 
+    // an image is pixels already, so it arrives on a slot like a frame but
+    // orders nothing and can close no loop
+    #[test]
+    fn an_image_lands_on_a_texture_slot_without_becoming_a_pass() {
+        let mut project = Project::new();
+        let image = project.add_texture().unwrap();
+        assert!(project.set_input(1, 1, Some(Frame::Image(image))));
+        assert_eq!(project.input(1, 1), Some(Frame::Image(image)));
+        assert!(project.problem().is_none(), "{:?}", project.problem());
+        assert_eq!(
+            project.passes(),
+            Ok(vec![NodeId::Shader(1)]),
+            "an image is not a pass of its own"
+        );
+
+        // and only onto a slot a shader has, like any other frame
+        assert!(!project.set_input(1, 0, Some(Frame::Image(image))));
+        assert!(!project.set_input(1, TEXTURES_MAX + 1, Some(Frame::Image(image))));
+        // a node that is not there feeds nothing
+        assert!(!project.set_input(1, 2, Some(Frame::Image(image + 1))));
+    }
+
+    #[test]
+    fn an_image_node_keeps_the_file_it_was_given() {
+        let mut project = Project::new();
+        let image = project.add_texture().unwrap();
+        assert_eq!(project.texture_path(image), None, "a new node holds none");
+        assert!(project.set_texture_path(image, Some("/tmp/noise.png".to_owned())));
+        assert!(
+            !project.set_texture_path(image, Some("/tmp/noise.png".to_owned())),
+            "the same file again is not a change"
+        );
+        assert_eq!(project.texture_path(image), Some("/tmp/noise.png"));
+        assert_eq!(
+            project.texture_paths().collect::<Vec<_>>(),
+            vec!["/tmp/noise.png"]
+        );
+
+        // deleting the node takes the slot it fed with it
+        assert!(project.set_input(1, 1, Some(Frame::Image(image))));
+        project.remove_texture(image);
+        assert_eq!(project.input(1, 1), None);
+        assert_eq!(project.texture_paths().count(), 0);
+    }
+
+    // an Image node reads nothing, so it takes no Params block either
+    #[test]
+    fn an_image_node_is_no_pass_to_attach_a_uniform_to() {
+        let mut project = Project::new();
+        let image = project.add_texture().unwrap();
+        let block = project.add_uniform().unwrap();
+        project.attach(NodeId::Texture(image), Some(block));
+        assert_eq!(project.attached(NodeId::Texture(image)), None);
+        assert_eq!(project.uniform_target(block), None);
+    }
+
     #[test]
     fn clearing_a_texture_slot_leaves_the_others_alone() {
         let mut project = Project::new();
         let second = project.add_shader().unwrap();
         let third = project.add_shader().unwrap();
-        assert!(project.set_input(third, 1, Some(1)));
-        assert!(project.set_input(third, 2, Some(second)));
+        assert!(project.set_input(third, 1, Some(Frame::Pass(1))));
+        assert!(project.set_input(third, 2, Some(Frame::Pass(second))));
         assert!(project.set_input(third, 1, None));
         assert_eq!(project.input(third, 1), None);
-        assert_eq!(project.input(third, 2), Some(second));
+        assert_eq!(project.input(third, 2), Some(Frame::Pass(second)));
         // and clearing a slot that is already empty is not a change
         assert!(!project.set_input(third, 1, None));
     }
@@ -771,7 +1109,7 @@ mod tests {
     fn removing_a_shader_drops_the_frames_it_was_feeding() {
         let mut project = Project::new();
         let second = project.add_shader().unwrap();
-        assert!(project.set_input(second, 1, Some(1)));
+        assert!(project.set_input(second, 1, Some(Frame::Pass(1))));
         project.remove_shader(1);
         assert_eq!(project.input(second, 1), None);
         assert!(project.problem().is_none(), "{:?}", project.problem());
@@ -782,16 +1120,67 @@ mod tests {
         let mut project = Project::new();
         let second = project.add_shader().unwrap();
         let block = project.add_uniform().unwrap();
-        project.attach(1, Some(block));
-        assert_eq!(project.attached(1), Some(block));
+        let first = NodeId::Shader(1);
+        let next = NodeId::Shader(second);
+        project.attach(first, Some(block));
+        assert_eq!(project.attached(first), Some(block));
 
-        project.attach(second, Some(block));
-        assert_eq!(project.attached(1), None, "it moved rather than forked");
-        assert_eq!(project.uniform_target(block), Some(second));
+        project.attach(next, Some(block));
+        assert_eq!(project.attached(first), None, "it moved rather than forked");
+        assert_eq!(project.uniform_target(block), Some(next));
         assert_eq!(project.problem(), None);
 
         project.remove_uniform(block);
-        assert_eq!(project.attached(second), None);
+        assert_eq!(project.attached(next), None);
+    }
+
+    #[test]
+    fn a_compute_pass_feeds_a_shader_only_on_the_buffer_slot() {
+        let mut project = Project::new();
+        let compute = project.add_compute().unwrap();
+        assert!(project.set_buffer(1, Some(compute)));
+        assert_eq!(project.buffer(1), Some(compute));
+        assert_eq!(project.problem(), None);
+        assert_eq!(
+            project.passes(),
+            Ok(vec![NodeId::Compute(compute), NodeId::Shader(1)])
+        );
+
+        // a buffer is not a frame, so it never lands on a texture slot
+        project.set_edge((NodeId::Shader(1), 1), Some(NodeId::Compute(compute)));
+        assert!(project.problem().is_some(), "a buffer arrived as a frame");
+    }
+
+    #[test]
+    fn a_compute_pass_takes_a_uniform_and_may_feed_the_output() {
+        let mut project = Project::new();
+        let compute = project.add_compute().unwrap();
+        let block = project.add_uniform().unwrap();
+        let pass = NodeId::Compute(compute);
+        project.attach(pass, Some(block));
+        assert_eq!(project.attached(pass), Some(block));
+
+        project.connect_node(Some(pass));
+        assert_eq!(project.output_node(), Some(pass));
+        assert_eq!(project.output(), None, "the Output shows no shader's frame");
+        assert_eq!(project.problem(), None);
+        assert_eq!(project.passes(), Ok(vec![pass]));
+
+        project.remove_compute(compute);
+        assert_eq!(project.output_node(), None);
+        assert_eq!(project.uniform_target(block), None);
+        assert_eq!(project.problem(), None);
+    }
+
+    #[test]
+    fn a_compute_pass_fills_a_buffer_the_preview_can_hold() {
+        let mut project = Project::new();
+        let compute = project.add_compute().unwrap();
+        assert!(project.set_elements(compute, 0), "clamped up from nothing");
+        assert_eq!(project.elements(compute), 1);
+        assert!(project.set_elements(compute, ELEMENTS_MAX * 2));
+        assert_eq!(project.elements(compute), ELEMENTS_MAX);
+        assert_eq!(project.problem(), None);
     }
 
     #[test]
