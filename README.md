@@ -73,9 +73,13 @@ struct Globals {
 
 ## Params and the Uniform node
 
-A Uniform node gives one shader up to sixteen named params, each a row on its card. Add it from **+ Add Node**, click its port and then the shader's **params** port to attach it, then build the block on the card itself: **+** in its header adds a param, clicking a name opens it for renaming, and the **×** on a row drops it. One Uniform node feeds one shader, so attaching it elsewhere moves it.
+Use a Uniform node to give a shader or compute pass up to 16 adjustable parameters, such as animation speed or scale.
 
-Their values go into a `Params` block at group 0, binding 1. The shader declares the matching struct itself, as it does for `Globals`, and **Copy params block** in the card's **⋯** menu puts the generated declaration on the clipboard:
+1. Add a **Uniform** node from **+ Add Node**. Click its **params** port, then the **params** port on the shader or compute card.
+2. Click **+** in the Uniform card's header to add a parameter. Click its name to rename it or **×** to delete it. New parameters range from 0 to 1. Edit `min` and `max` in the project file to change that range.
+3. Choose **⋯ → Copy params block** on the Uniform card and paste the generated declaration into your WGSL.
+
+The declaration maps the parameter values to group 0, binding 1. For a card with `speed` and `scale`, it looks like this.
 
 ```wgsl
 struct Params {
@@ -88,76 +92,75 @@ struct Params {
 @group(0) @binding(1) var<uniform> params: Params;
 ```
 
-One connection carries the whole block, so an empty card shows a single **params** port and a card with members shows one port per param. Any of them, on either card, stands for all of them.
+One connection carries the entire block. When a card shows a port for each parameter, you can use any of those ports to connect the block. Connecting a Uniform node to another pass moves it from its current pass.
 
-The shader reads values in the order listed on the Uniform card. Deleting a parameter shifts later values into earlier slots, so re-copy the declaration and update the shader’s field references. After a rename, update references if you paste the declaration with the new name. The name field turns red and preserves the stored name if the new name is invalid in WGSL. New params range from 0 to 1. To change that range, edit `min` and `max` in the project file.
-
-Why the block sits there, what the padding is for and which names are refused are in [ADR 0007](docs/adr/0007-params-at-group-zero-binding-one.md).
+WGSL reads the values in the order they appear on the card. If you delete `speed` from the example, `scale` moves into the first slot. Copy the declaration again and update the field references in your WGSL. Renaming a parameter keeps its slot, so the existing WGSL continues to work. If you paste the declaration with the new name, update its references too. Invalid WGSL names turn the name field red and leave the previous name in place.
 
 ## Passes and texture inputs
 
-A shader can sample what another shader rendered. Click an unconnected texture input such as **input1** on the reader, then click **color** on the source shader. Either end can start the connection if that port is free. A shader card shows the slots it uses plus the next free one, up to four.
+Connect the **color** output of one shader to a texture input on another to build a chain of passes. For example, to add a blur, click **input1** on the blur shader, then click **color** on the shader that renders the image. You can start at either port if it is free.
 
-The frames arrive at group 1, and the card's **⋯** menu copies the declaration for the slots it is carrying:
+Each shader supports up to four texture inputs. Its card shows the connected inputs and the next free one. Choose **⋯ → Copy bindings** on the receiving shader and paste the declarations into its WGSL. With **input1** connected, the declarations look like this.
 
 ```wgsl
 @group(1) @binding(0) var frame_sampler: sampler;
 @group(1) @binding(1) var input1: texture_2d<f32>;
 ```
 
-An imported image arrives on these same slots and reads exactly the same way; see [Imported images](#imported-images). Every slot is bound whether a shader declares it or not; an unconnected one reads as transparent black. The passes are sorted from the Output backwards, so each renders before whatever reads it and a shader no chain reaches is not rendered at all. A connection that would leave a shader reading its own frame back is refused as you make it, and a chain deeper than eight passes is refused as the file opens.
+Use `textureSample(input1, frame_sampler, uv)` to read that input in `fs_main`. An unconnected input samples as transparent black. [Imported images](#imported-images) use the same texture inputs.
 
-Why group 1, why four slots and why the names are fixed are in [ADR 0008](docs/adr/0008-frames-at-group-one.md); why wiring takes two clicks is in [ADR 0009](docs/adr/0009-wiring-takes-two-clicks.md).
+Rasterloom renders only the passes that contribute to **Output**, with each source rendered before the passes that read it. The editor rejects connections that create a cycle. When opening a project, Rasterloom rejects graphs that need more than eight passes to render **Output**.
 
 ## Compute passes
 
-A Compute Pass node runs WGSL with a `cs_main` entry point and fills one buffer of `f32` values. Add it from **+ Add Node**, click its card to edit the kernel, and set how many values it fills with the **−** and **+** beside **elements** on the card.
+A Compute Pass runs a WGSL kernel with a `cs_main` entry point and writes to a buffer of `f32` values.
 
-The buffer arrives at group 2, and **Copy buffer binding** in the card's **⋯** menu puts the declaration on the clipboard:
+1. Add a **Compute Pass** from **+ Add Node** and click its card to edit the kernel.
+2. Use **−** and **+** beside **elements** to set how many values the buffer holds.
+3. Choose **⋯ → Copy buffer binding** on the compute card and paste the writable binding into the kernel.
 
 ```wgsl
 @group(2) @binding(0) var<storage, read_write> values: array<f32>;
 ```
 
-A kernel reads `Globals` and its `Params` at the same addresses a shader does, so a Uniform node attaches to a compute card exactly as it does to a shader, and a kernel that binds `Globals` runs the clock for the whole graph.
+Rasterloom calculates the dispatch size by dividing the element count by the literal x dimension of `@workgroup_size` and rounding up. As in the starter kernel, check that the invocation's x index is less than `arrayLength(&values)` before writing. If the dispatch exceeds the GPU's workgroup limit, Rasterloom reports an error for that pass.
 
-To read the buffer in a shader, click its free **values** input, then the compute card’s **values** port. The input appears on every shader card once the graph holds a compute pass. The shader declares the binding read-only, which is what its own **⋯** menu copies:
+Compute passes use the same `Globals` and `Params` bindings as fragment shaders. Connect a Uniform node to control the kernel's parameters. Binding `Globals` starts the preview clock for the graph.
+
+**Read the buffer in a shader.** Adding a Compute Pass reveals a **values** input on each shader card. Click the receiving shader's free **values** input, then the compute pass's **values** output. Choose **⋯ → Copy bindings** on the shader card to get the read-only declaration.
 
 ```wgsl
 @group(2) @binding(0) var<storage, read> values: array<f32>;
 ```
 
-Wiring a compute pass straight to the Output shows the buffer itself: Rasterloom colour-maps the values row-major over as square a grid as the count allows, cold to hot. A compute pass is a target like any shader, so **Run**, the **Target** dropdown and **Graph → Connect Selected to Output** all reach it.
-
-The dispatch is the element count divided by the `@workgroup_size` the kernel declares, rounded up, so guard against `arrayLength(&values)` as the starter kernel does. The width has to be a literal on x rather than an `override`, and a count wide enough to need more workgroups than your GPU dispatches at once is refused with a diagnostic naming the card.
-
-Why group 2, how the dispatch is counted and why the colour map is not a node are in [ADR 0010](docs/adr/0010-buffers-at-group-two.md).
+**Preview the buffer directly.** Connect the compute pass to **Output**. Rasterloom lays out the values left to right, row by row, in a grid as close to square as the element count allows. The colour map shows low values in cool colours and high values in warm colours. Compute passes work with **Run**, the **Target** dropdown and **Graph → Connect Selected to Output**.
 
 ## Imported images
 
-An Image node reads a file from disk and hands its pixels to a shader's texture slot. Add one from **+ Add Node**, click the file icon in its header to choose a PNG, JPEG or WebP, and wire its **image** port to a shader's **input1**. The slot is the same one another pass's frame arrives on, so the shader declares nothing special — **Copy bindings** in the shader card's **⋯** menu gives the declaration either way:
+Use an Image node to sample a PNG, JPEG or WebP from disk.
 
-```wgsl
-@group(1) @binding(1) var input1: texture_2d<f32>;
-```
+1. Add an **Image** node from **+ Add Node** and click the file icon on its card to choose an image. The card shows the filename and dimensions.
+2. Connect the **image** port to a free shader texture input such as **input1**.
+3. Choose **⋯ → Copy bindings** on the shader card and paste the declarations into your WGSL. Sample the image with the same `textureSample` call shown under [texture inputs](#passes-and-texture-inputs).
 
-The card shows the file's name and the size it came back as. A file that cannot be read marks the card and says why in the banner under the toolbar; the slot falls back to a blank frame, so one bad file never stops the preview.
+Images can be up to 4096 pixels on each side. If a file fails to load, the card shows an error, the banner below the toolbar explains the failure and the input samples as transparent black.
 
-The path is stored relative to the project file wherever it can be, so moving a graph and its images together keeps them connected. Images are decoded once and kept on the GPU, not re-read every frame, and an Image node is not a pass — it costs none of the eight a preview renders.
-
-Images up to 4096 px a side are imported; a larger file is refused rather than quietly scaled. A shader sees normalized `uv` and nothing about the image's shape, so pass the aspect ratio in through a Uniform param if the math needs it. The reasoning is in [ADR 0013](docs/adr/0013-images-by-reference.md).
+Rasterloom stores the image path relative to the project file when possible. Keep the same folder layout when moving the project and its images. Rasterloom decodes each image on load and keeps it on the GPU. Image nodes use no render-pass slots. If your shader needs the image's aspect ratio for its UV calculations, supply it as a Uniform parameter.
 
 ## Pass timing
 
-While the preview is running, each shader and compute card shows what that pass spent on the GPU in its last frame, beside the card's kind. The figure comes from GPU timestamps, so it measures the pass itself rather than the wait around it, and the cards fall silent when the preview is closed.
+While the preview runs, Rasterloom shows two timing measurements.
 
-It will not add up to the render cost in the status bar, in either direction. That one is wall-clock around the whole frame — allocating the uniform blocks, encoding and reading the image back included — so a graph with fast passes and a slow frame is spending its time outside the passes. And because the GPU pipelines consecutive passes, a long chain's figures can add up to *more* than the frame they ran in: each says what that pass cost, not what share of the frame it took. On an adapter without timestamp queries the cards simply show no figure; nothing else changes. The details are in [ADR 0011](docs/adr/0011-per-pass-gpu-timing.md).
+- **On each shader or compute card**, GPU timestamps measure how long the pass took on the GPU. Card timings appear for executed passes on adapters that support timestamp queries and clear when the preview closes.
+- **In the status bar**, render time measures wall-clock time for the frame, including uniform allocation, command encoding and image readback.
+
+GPU work from consecutive passes can overlap, so adding the card timings can give a larger figure than the frame time in the status bar.
 
 ## Preview latency
 
-An animated preview shows the frame before the one it just submitted, so a render never stops to wait for its own pixels to come back from the GPU. That cut the wall clock around a frame by 44 to 70 percent depending on size — a 2048x2048 preview went from 2.0 ms to 1.1 ms, and an eight-pass chain at 1024x1024 from 2.0 ms to 0.7 ms — at the cost of one frame of display latency on content that is moving anyway.
+Once an animated preview has warmed up, Rasterloom submits the next frame to the GPU and reads back the previous one. This overlaps rendering with readback and adds one frame of display latency. A static preview renders once per edit and waits for that frame, so the displayed result reflects the latest change.
 
-A graph that reads no clock is not pipelined: it is drawn once an edit, so it waits for its own frame and always shows exactly what you last changed. The reasoning, including why the preview is not handed to the GPU-resident `surface()` element instead, is in [ADR 0014](docs/adr/0014-pipelined-preview-readback.md).
+In the Apple silicon benchmarks, pipelining reduced median render time from 2.0 ms to 1.1 ms for a single pass at 2048 × 2048 and from 2.0 ms to 0.7 ms for eight passes at 1024 × 1024.
 
 ## Controls
 
@@ -192,9 +195,9 @@ A graph that reads no clock is not pipelined: it is drawn once an edit, so it wa
 
 ## Undo and redo
 
-Every change to the graph is undoable: adding or deleting a node, wiring or unwiring a port, moving a slider, renaming a card or a param, stepping an element count, dragging a card, and editing WGSL. A run of the same kind of change folds into one step, so typing a line or dragging a card comes back in one ⌘Z rather than in dozens.
+Use **Edit → Undo** or **Edit → Redo** for graph edits such as adding nodes, changing connections or editing WGSL. A continuous drag or a short burst of typing usually counts as one step. While a text field is focused, the keyboard shortcuts apply to that field.
 
-Opening a file, starting a new graph and loading a preset clear the stack rather than joining it — those replace the graph outright, and the unsaved-work prompt is what protects them. Undo does not reach the preview, the zoom or the pane layout, which are not the project. Why it stores whole projects, and how ⌘Z stays out of the editor's own undo, are in [ADR 0012](docs/adr/0012-undo-by-project-snapshot.md).
+Undo history covers project edits only. Opening a file, starting a new graph or loading a preset clears that history. Rasterloom prompts you if you have unsaved work before switching graphs.
 
 ## Roadmap
 
@@ -216,8 +219,6 @@ Opening a file, starting a new graph and loading a preset clear the stack rather
 - `src/ui/textures.rs` chooses image files and reads them for the slots that sample them.
 - `src/ui/edits.rs` keeps the undo stack: what the project looked like before each edit, and what a restore has to put back around it.
 - `src/ui/workspace.rs` lays out the workspace and handles file dialogs. The pane implementations are in `canvas.rs`, `editor.rs`, and `viewport.rs`. `inspector.rs` holds the controls behind a card, including the Uniform node's sliders.
-
-Decisions behind the shader interface, the Output connection, the uniform blocks, the texture inputs and the save format are recorded in [`docs/adr/`](docs/adr).
 
 ## Built with
 
