@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  # so the build can be exercised without cutting a tag; no release is made
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: ${{ matrix.slug }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # both macOS architectures from the one arm64 runner, joined with
+          # lipo, rather than depending on a real Intel runner staying available
+          - slug: universal-apple-darwin
+            runner: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            archive: tar.gz
+          - slug: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - slug: x86_64-pc-windows-msvc
+            runner: windows-latest
+            targets: x86_64-pc-windows-msvc
+            archive: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # gpui draws through blade on Linux and reads fonts through freetype and
+      # fontconfig, none of which the runner image carries
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential pkg-config libclang-dev \
+            libfontconfig-dev libfreetype6-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcb-xkb-dev libxcb-randr0-dev \
+            libxcb-cursor-dev libwayland-dev libvulkan-dev
+
+      - name: Install Rust
+        id: rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          for target in ${{ matrix.targets }}; do
+            rustup target add "$target"
+          done
+          echo "version=$(rustc -V | tr -d ' ()')" >> "$GITHUB_OUTPUT"
+
+      # keyed on the compiler too, so a toolchain bump does not reuse objects
+      # built by the one before it
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ matrix.slug }}-${{ steps.rust.outputs.version }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ matrix.slug }}-${{ steps.rust.outputs.version }}-
+
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --locked --target "$target"
+          done
+
+      # the binary embeds its own fonts, icons and presets, so an archive needs
+      # nothing beside it but the licences
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          # a manual run is on a branch, whose name may hold a slash
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(git rev-parse --short HEAD)"
+          fi
+          exe=""
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            exe=".exe"
+          fi
+          stage="rasterloom-${version}-${{ matrix.slug }}"
+          mkdir "$stage"
+
+          built=()
+          for target in ${{ matrix.targets }}; do
+            built+=("target/${target}/release/rasterloom${exe}")
+          done
+          if [ "${#built[@]}" -gt 1 ]; then
+            lipo -create -output "$stage/rasterloom" "${built[@]}"
+            lipo -info "$stage/rasterloom"
+          else
+            cp "${built[0]}" "$stage/rasterloom${exe}"
+          fi
+          cp README.md LICENSE-APACHE LICENSE-MIT "$stage/"
+
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a "$stage.zip" "$stage"
+            echo "ASSET=$stage.zip" >> "$GITHUB_ENV"
+          else
+            tar czf "$stage.tar.gz" "$stage"
+            echo "ASSET=$stage.tar.gz" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.slug }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    # a manual run proves the build; only a tag publishes
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ls -l assets
+          gh release create "$GITHUB_REF_NAME" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag \
+            assets/*
