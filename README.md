@@ -137,7 +137,13 @@ Images up to 4096 px a side are imported; a larger file is refused rather than q
 
 While the preview is running, each shader and compute card shows what that pass spent on the GPU in its last frame, beside the card's kind. The figure comes from GPU timestamps, so it measures the pass itself rather than the wait around it, and the cards fall silent when the preview is closed.
 
-It will not add up to the render cost in the status bar. That one is wall-clock around the whole frame — compiling, writing the uniform blocks and reading the image back included — so a graph with fast passes and a slow frame is spending its time outside the passes. On an adapter without timestamp queries the cards simply show no figure; nothing else changes. The details are in [ADR 0011](docs/adr/0011-per-pass-gpu-timing.md).
+It will not add up to the render cost in the status bar, in either direction. That one is wall-clock around the whole frame — allocating the uniform blocks, encoding and reading the image back included — so a graph with fast passes and a slow frame is spending its time outside the passes. And because the GPU pipelines consecutive passes, a long chain's figures can add up to *more* than the frame they ran in: each says what that pass cost, not what share of the frame it took. On an adapter without timestamp queries the cards simply show no figure; nothing else changes. The details are in [ADR 0011](docs/adr/0011-per-pass-gpu-timing.md).
+
+## Preview latency
+
+An animated preview shows the frame before the one it just submitted, so a render never stops to wait for its own pixels to come back from the GPU. That cut the wall clock around a frame by 44 to 70 percent depending on size — a 2048x2048 preview went from 2.0 ms to 1.1 ms, and an eight-pass chain at 1024x1024 from 2.0 ms to 0.7 ms — at the cost of one frame of display latency on content that is moving anyway.
+
+A graph that reads no clock is not pipelined: it is drawn once an edit, so it waits for its own frame and always shows exactly what you last changed. The reasoning, including why the preview is not handed to the GPU-resident `surface()` element instead, is in [ADR 0014](docs/adr/0014-pipelined-preview-readback.md).
 
 ## Controls
 

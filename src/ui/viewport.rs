@@ -71,6 +71,7 @@ impl Workspace {
         self.frame_rate = None;
         self.readback_bytes = 0;
         self.timings.clear();
+        self.renderer.forget_frame();
         if let Some(frame) = self.frame.take() {
             cx.drop_image(frame, Some(window));
         }
@@ -191,6 +192,7 @@ impl Workspace {
             self.frame_rate = None;
             // nothing is being drawn, so the cards have nothing left to report
             self.timings.clear();
+            self.renderer.forget_frame();
             self.rendering = false;
             self.preview_task = (!connected.is_empty()).then(|| {
                 let renderer = Arc::clone(&self.renderer);
@@ -246,8 +248,11 @@ impl Workspace {
                             Ok(preview) => {
                                 workspace.preview_size = preview.size;
                                 workspace.readback_bytes = preview.readback_bytes;
-                                workspace.timings =
-                                    timed(&workspace.preview_order, &preview.timings);
+
+                                // a frame already reported on says nothing
+                                if let Some(spans) = &preview.timings {
+                                    workspace.timings = timed(&workspace.preview_order, spans);
+                                }
                                 if let Some(old) = workspace.frame.replace(Arc::new(preview.image))
                                 {
                                     cx.drop_image(old, Some(window));

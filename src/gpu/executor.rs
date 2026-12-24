@@ -149,9 +149,7 @@ pub(crate) struct Preview {
     pub image: RenderImage,
     pub animated: bool,
     pub elapsed: Duration,
-    /// What each pass given to `render` spent on the GPU, in the same order.
-    /// Empty on an adapter that cannot time a pass.
-    pub timings: Vec<Duration>,
+    pub timings: Option<Vec<Duration>>,
     pub size: (u32, u32),
     pub readback_bytes: u32,
 }
@@ -212,6 +210,19 @@ impl PreviewRenderer {
         gpu.images.load(gpu, path)
     }
 
+    /// Let go of the frame still on its way back, so the next render shows its
+    /// own rather than one drawn for a graph that is no longer on screen.
+    pub(crate) fn forget_frame(&self) {
+        if let Some(Ok(gpu)) = self.gpu.get() {
+            drop(
+                gpu.flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take(),
+            );
+        }
+    }
+
     /// Let go of every image but the ones this graph still reads.
     pub(crate) fn forget_images(&self, keep: &BTreeSet<PathBuf>) {
         if let Some(Ok(gpu)) = self.gpu.get() {
@@ -264,38 +275,102 @@ fn tighten(padded: &[u8], row_bytes: u32, padded_row: u32, height: u32) -> Vec<u
     tight
 }
 
-fn read_back(
-    device: &wgpu::Device,
-    buffer: &wgpu::Buffer,
-    submission: wgpu::SubmissionIndex,
-    row_bytes: u32,
-    padded_row: u32,
-    height: u32,
-) -> Result<Vec<u8>, String> {
-    let slice = buffer.slice(..);
+type Mapping = std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>;
+
+fn request(buffer: &wgpu::Buffer) -> Mapping {
     let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(MapMode::Read, move |result| {
+    buffer.slice(..).map_async(MapMode::Read, move |result| {
         let _ = sender.send(result);
     });
-    device
-        .poll(PollType::Wait {
-            submission_index: Some(submission),
-            timeout: Some(Duration::from_secs(5)),
-        })
-        .map_err(|error| error.to_string())?;
     receiver
-        .try_recv()
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
+}
 
-    // gpui reads these bytes in bgra order
-    let bytes = slice
-        .get_mapped_range()
-        .map_err(|error| error.to_string())?;
-    let tight = tighten(&bytes, row_bytes, padded_row, height);
-    drop(bytes);
-    buffer.unmap();
-    Ok(tight)
+/// A frame that has been submitted and whose pixels are still on their way
+/// back
+pub(super) struct InFlight {
+    slot: usize,
+    buffer: wgpu::Buffer,
+    mapped: Mapping,
+    submission: Option<wgpu::SubmissionIndex>,
+    size: (u32, u32),
+    row_bytes: u32,
+    padded_row: u32,
+    readback_bytes: u32,
+    timings: Option<Timings>,
+    tick: Option<f32>,
+    asked: usize,
+    animated: bool,
+    held: bool,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        // a buffer left mapped is rejected the next time a frame copies into it
+        if self.held {
+            self.buffer.unmap();
+        }
+    }
+}
+
+/// What to do with a readback buffer once its pixels have been copied out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    Unmap,
+    Keep,
+}
+
+/// What a frame hands back once its pixels have arrived.
+struct Shown {
+    pixels: Vec<u8>,
+    size: (u32, u32),
+    readback_bytes: u32,
+    animated: bool,
+    timings: Option<Vec<Duration>>,
+}
+
+impl InFlight {
+    /// Collect this frame's pixels and timings.
+    fn collect(&mut self, gpu: &Gpu, after: After) -> Result<Shown, String> {
+        let device = &gpu.device;
+        if let Some(submission) = self.submission.take() {
+            device
+                .poll(PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(Duration::from_secs(5)),
+                })
+                .map_err(|error| error.to_string())?;
+            self.mapped
+                .try_recv()
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())?;
+        }
+        // gpui reads these bytes in bgra order
+        let slice = self.buffer.slice(..);
+        let bytes = slice
+            .get_mapped_range()
+            .map_err(|error| error.to_string())?;
+        let pixels = tighten(&bytes, self.row_bytes, self.padded_row, self.size.1);
+        drop(bytes);
+        if after == After::Unmap {
+            self.buffer.unmap();
+            self.held = false;
+        }
+        let timings = match (self.timings.take(), self.tick) {
+            (Some(timings), Some(tick)) => Some(folded(timings.finish(gpu, tick), self.asked)),
+            // a set exists only where the GPU can time a pass, so this cannot
+            // be reached; its map is outstanding, so the set is dropped
+            (Some(_), None) => Some(Vec::new()),
+            // reported already, by the collect that first read this frame
+            (None, _) => None,
+        };
+        Ok(Shown {
+            pixels,
+            size: self.size,
+            readback_bytes: self.readback_bytes,
+            animated: self.animated,
+            timings,
+        })
+    }
 }
 
 // a pass names itself in whatever it failed at, so the diagnostic points at a
@@ -444,17 +519,48 @@ struct Resources<'frame> {
 /// Timing is best effort throughout: a GPU that cannot measure a pass, or an
 /// adapter that hands back nothing usable, leaves the preview without timings
 /// rather than failing the frame.
-struct Timings {
+pub(super) struct Timings {
     set: wgpu::QuerySet,
     resolved: wgpu::Buffer,
     read: wgpu::Buffer,
     count: u32,
+    mapped: Option<Mapping>,
 }
+
+/// At most two frames hold a set at once: the one in flight and the one being
+/// submitted. Anything past that would never be reached for.
+const SPARE_TIMINGS: usize = 2;
 
 impl Timings {
     fn new(gpu: &Gpu, passes: usize) -> Option<Self> {
         // a begin and an end stamp a pass
         let count = u32::try_from(passes).ok()?.checked_mul(2)?;
+        let mut spare = gpu
+            .spare
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(at) = spare.iter().position(|held| held.count == count) {
+            return Some(spare.swap_remove(at));
+        }
+        // a graph that changed shape will not reach for the old size again
+        spare.clear();
+        drop(spare);
+        Self::allocate(gpu, count)
+    }
+
+    /// Hand a set back for the next frame to stamp. Only `finish` may call
+    /// this, and only where the map resolved, so the buffer is known unmapped.
+    fn recycle(self, gpu: &Gpu) {
+        let mut spare = gpu
+            .spare
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if spare.len() < SPARE_TIMINGS {
+            spare.push(self);
+        }
+    }
+
+    fn allocate(gpu: &Gpu, count: u32) -> Option<Self> {
         let set = gpu.timestamps(count)?;
         let size = u64::from(count) * u64::from(wgpu::QUERY_SIZE);
         let buffer = |label: &str, usage| {
@@ -476,12 +582,32 @@ impl Timings {
                 BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             ),
             count,
+            mapped: None,
         })
     }
 
     fn resolve(&self, encoder: &mut wgpu::CommandEncoder) {
         encoder.resolve_query_set(&self.set, 0..self.count, &self.resolved, 0);
         encoder.copy_buffer_to_buffer(&self.resolved, 0, &self.read, 0, self.read.size());
+    }
+
+    fn request(&mut self) {
+        self.mapped = Some(request(&self.read));
+    }
+
+    fn finish(mut self, gpu: &Gpu, tick: f32) -> Vec<Duration> {
+        let spans = match self.mapped.take().map(|mapped| mapped.try_recv()) {
+            Some(Ok(Ok(()))) => {
+                let spans = self.spans(tick);
+                self.read.unmap();
+                spans
+            }
+            // the map was refused, so nothing is mapped and the set is clean
+            Some(Ok(Err(_))) | None => Vec::new(),
+            Some(Err(_)) => return Vec::new(),
+        };
+        self.recycle(gpu);
+        spans
     }
 
     #[expect(
@@ -491,20 +617,8 @@ impl Timings {
         clippy::cast_possible_truncation,
         reason = "a tick count over a frame is far inside what f64 holds exactly"
     )]
-    fn read(&self, device: &wgpu::Device, tick: f32) -> Vec<Duration> {
-        let slice = self.read.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(MapMode::Read, move |result| {
-            let _ = sender.send(result);
-        });
-        let polled = device.poll(PollType::Wait {
-            submission_index: None,
-            timeout: Some(Duration::from_secs(5)),
-        });
-        if polled.is_err() || !matches!(receiver.try_recv(), Ok(Ok(()))) {
-            return Vec::new();
-        }
-        let Ok(bytes) = slice.get_mapped_range() else {
+    fn spans(&self, tick: f32) -> Vec<Duration> {
+        let Ok(bytes) = self.read.slice(..).get_mapped_range() else {
             return Vec::new();
         };
         let stamp = |at: usize| {
@@ -514,16 +628,56 @@ impl Timings {
                 .map_or(0, u64::from_ne_bytes)
         };
         // an unwritten or wrapped pair reads as no time rather than a wild one
-        let spans = (0..bytes.len() / 16)
+        (0..bytes.len() / 16)
             .map(|pass| {
                 let ticks = stamp(pass * 2 + 1).saturating_sub(stamp(pass * 2));
                 Duration::from_nanos((ticks as f64 * f64::from(tick)) as u64)
             })
-            .collect();
-        drop(bytes);
-        self.read.unmap();
-        spans
+            .collect()
     }
+}
+
+fn slot_for(flight: &mut Option<InFlight>, size: (u32, u32)) -> usize {
+    if flight.as_ref().is_some_and(|frame| frame.size != size) {
+        drop(flight.take());
+    }
+    flight.as_ref().map_or(0, |frame| 1 - frame.slot)
+}
+
+/// Hand back the frame submitted before this one, which is already on its way.
+fn show(
+    gpu: &Gpu,
+    flight: &mut Option<InFlight>,
+    mut submitted: InFlight,
+) -> Result<Shown, String> {
+    // a still graph is drawn once an edit, so there is no later call to collect
+    // this frame on: handing back the one before it would leave the preview an
+    // edit behind for as long as the graph stands still
+    if !submitted.animated {
+        drop(flight.take());
+        return submitted.collect(gpu, After::Unmap);
+    }
+    let mut earlier = flight.replace(submitted);
+    match earlier.as_mut() {
+        Some(frame) => frame.collect(gpu, After::Unmap),
+        None => flight.as_mut().map_or_else(
+            || Err("no frame in flight".to_owned()),
+            |frame| frame.collect(gpu, After::Keep),
+        ),
+    }
+}
+
+fn finish(shown: Shown) -> Result<Preview, Failure> {
+    let pixels = RgbaImage::from_raw(shown.size.0, shown.size.1, shown.pixels)
+        .ok_or_else(|| Failure::from("GPU returned a preview with an unexpected size"))?;
+    Ok(Preview {
+        image: RenderImage::new([Frame::new(pixels)]),
+        animated: shown.animated,
+        elapsed: Duration::ZERO,
+        timings: shown.timings,
+        size: shown.size,
+        readback_bytes: shown.readback_bytes,
+    })
 }
 
 /// The time each pass the caller named took, with the colour map the executor
@@ -751,15 +905,20 @@ fn render(
     };
     // the same pane size comes back every frame, so keep the targets around
     let mut lease = gpu.lease(size, passes.len(), u64::from(readback_bytes));
-    let Targets { textures, buffer } = lease.targets().clone();
+    let Targets { textures, buffers } = lease.targets().clone();
     let views: Vec<TextureView> = textures
         .iter()
         .take(passes.len())
         .map(|texture| texture.create_view(&TextureViewDescriptor::default()))
         .collect();
     let imported = gpu.images.views(image_paths(passes));
+    let mut flight = gpu
+        .flight
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let slot = slot_for(&mut flight, (width, height));
     let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor::default());
-    let timings = Timings::new(gpu, passes.len());
+    let mut timings = Timings::new(gpu, passes.len());
     encode(
         gpu,
         &mut encoder,
@@ -777,7 +936,7 @@ fn render(
     encoder.copy_texture_to_buffer(
         textures[last].as_image_copy(),
         TexelCopyBufferInfo {
-            buffer: &buffer,
+            buffer: &buffers[slot],
             layout: TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(padded_row),
@@ -793,30 +952,36 @@ fn render(
         .queue
         .submit([encoder.finish()])
         .ok_or_else(|| Failure::from("GPU rejected the preview commands"))?;
-
-    // a failure can leave the buffer mapped, so drop it rather than unmap
-    let tight = match read_back(device, &buffer, submission, row_bytes, padded_row, height) {
-        Ok(tight) => tight,
-        Err(error) => {
-            lease.discard();
-            return Err(error.into());
-        }
-    };
-    let pixels = RgbaImage::from_raw(width, height, tight)
-        .ok_or_else(|| Failure::from("GPU returned a preview with an unexpected size"))?;
-    Ok(Preview {
-        image: RenderImage::new([Frame::new(pixels)]),
+    if let Some(timings) = &mut timings {
+        timings.request();
+    }
+    let submitted = InFlight {
+        slot,
+        mapped: request(&buffers[slot]),
+        buffer: buffers[slot].clone(),
+        submission: Some(submission),
+        size: (width, height),
+        row_bytes,
+        padded_row,
+        readback_bytes,
+        timings,
+        tick: gpu.tick,
+        asked,
         // one pass reading the clock animates the whole chain, see ADR 0006
         animated: built.iter().any(Built::animated),
-        elapsed: Duration::ZERO,
-        timings: timings
-            .zip(gpu.tick)
-            .map_or_else(Vec::new, |(timings, tick)| {
-                folded(timings.read(device, tick), asked)
-            }),
-        size: (width, height),
-        readback_bytes,
-    })
+        held: true,
+    };
+
+    match show(gpu, &mut flight, submitted) {
+        Ok(shown) => finish(shown),
+        // a failure can leave a buffer mapped, so drop the pool rather than
+        // unmap it
+        Err(error) => {
+            drop(flight.take());
+            lease.discard();
+            Err(error.into())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -839,6 +1004,17 @@ mod tests {
             source: source.to_owned(),
             ..Pass::default()
         }]
+    }
+
+    /// The frame drawn at `time`, rather than the one the preview hands back.
+    fn settled(
+        renderer: &PreviewRenderer,
+        passes: &[Pass],
+        time: f32,
+        size: (u32, u32),
+    ) -> Result<Preview, Failure> {
+        renderer.render(passes, time, size)?;
+        renderer.render(passes, time, size)
     }
 
     fn with_params(source: &str, params: &[Param]) -> Vec<Pass> {
@@ -891,15 +1067,8 @@ mod tests {
         assert!(renderer.render(&only(source), 0.0, DEFAULT_SIZE).is_ok());
     }
 
-    // overlapping renders used to share one pooled buffer
-    #[test]
-    #[ignore = "requires a native GPU adapter"]
-    fn overlapping_renders_do_not_share_a_readback_buffer() {
-        let project = Project::new();
-        let source = project
-            .source(project.output().unwrap())
-            .unwrap()
-            .to_owned();
+    fn overlapping(source: &str) {
+        let source = source.to_owned();
         let renderer = Arc::new(PreviewRenderer::default());
         let threads: Vec<_> = (0_u8..4)
             .map(|_| {
@@ -921,6 +1090,35 @@ mod tests {
                 assert_eq!(outcome.as_ref().ok(), Some(&DEFAULT_SIZE), "{outcome:?}");
             }
         }
+    }
+
+    // overlapping renders used to share one pooled buffer
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn overlapping_still_renders_do_not_share_a_readback_buffer() {
+        let project = Project::new();
+        overlapping(project.source(project.output().unwrap()).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn overlapping_animated_renders_do_not_share_a_readback_buffer() {
+        overlapping(
+            r"
+struct Globals {
+    time: f32,
+    _pad: f32,
+    resolution: vec2<f32>,
+};
+
+@group(0) @binding(0) var<uniform> globals: Globals;
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(uv, fract(globals.time), 1.0);
+}
+",
+        );
     }
 
     #[test]
@@ -961,9 +1159,9 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 }
 ";
         let renderer = PreviewRenderer::default();
-        let first = renderer.render(&only(source), 0.0, DEFAULT_SIZE).unwrap();
+        let first = settled(&renderer, &only(source), 0.0, DEFAULT_SIZE).unwrap();
         assert!(first.animated);
-        let later = renderer.render(&only(source), 1.5, DEFAULT_SIZE).unwrap();
+        let later = settled(&renderer, &only(source), 1.5, DEFAULT_SIZE).unwrap();
         assert_ne!(
             first.image.as_bytes(0).unwrap(),
             later.image.as_bytes(0).unwrap(),
@@ -1101,12 +1299,11 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
             })
             .collect();
         let renderer = PreviewRenderer::default();
-        let preview = renderer.render(&passes, 0.6, DEFAULT_SIZE).unwrap();
+        let preview = settled(&renderer, &passes, 0.6, DEFAULT_SIZE).unwrap();
         assert!(preview.animated, "the rings read the clock");
 
         // the blur spreads the rings, so it is not the frame the rings drew
-        let alone = renderer
-            .render(&passes[..1], 0.6, DEFAULT_SIZE)
+        let alone = settled(&renderer, &passes[..1], 0.6, DEFAULT_SIZE)
             .unwrap()
             .image
             .as_bytes(0)
@@ -1211,12 +1408,11 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
             })
             .collect();
         let renderer = PreviewRenderer::default();
-        let preview = renderer.render(&passes, 0.0, DEFAULT_SIZE).unwrap();
+        let preview = settled(&renderer, &passes, 0.0, DEFAULT_SIZE).unwrap();
         assert!(preview.animated, "the kernel reads the clock");
         assert_ne!(
             preview.image.as_bytes(0).unwrap(),
-            renderer
-                .render(&passes, 2.5, DEFAULT_SIZE)
+            settled(&renderer, &passes, 2.5, DEFAULT_SIZE)
                 .unwrap()
                 .image
                 .as_bytes(0)
@@ -1278,14 +1474,16 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         chain.push(inverting());
         let renderer = PreviewRenderer::default();
         let preview = renderer.render(&chain, 0.0, DEFAULT_SIZE).unwrap();
-        if preview.timings.is_empty() {
+        let spans = preview
+            .timings
+            .expect("a frame of its own reports its spans");
+        if spans.is_empty() {
             return; // this adapter has no timestamp queries
         }
-        assert_eq!(preview.timings.len(), 2, "one span a pass");
+        assert_eq!(spans.len(), 2, "one span a pass");
         assert!(
-            preview.timings.iter().any(|span| *span > Duration::ZERO),
-            "every pass measured as instant: {:?}",
-            preview.timings
+            spans.iter().any(|span| *span > Duration::ZERO),
+            "every pass measured as instant: {spans:?}"
         );
 
         // the colour map appended past a compute Output is not a card of its
@@ -1293,7 +1491,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         let coloured = renderer
             .render(&[filling(4096)], 0.0, DEFAULT_SIZE)
             .unwrap();
-        assert_eq!(coloured.timings.len(), 1);
+        assert_eq!(coloured.timings.as_deref().map(<[_]>::len), Some(1));
     }
 
     #[test]
@@ -1375,6 +1573,117 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
         assert!(error.contains("notes.png"), "{error}");
     }
 
+    /// A pass that inverts whatever the pass before it drew.
+    fn inverting_from(index: usize) -> Pass {
+        Pass {
+            stage: Stage::Render {
+                inputs: vec![Source::Pass(index)],
+                buffer: None,
+            },
+            ..inverting()
+        }
+    }
+
+    fn millis(span: Duration) -> f64 {
+        span.as_secs_f64() * 1000.0
+    }
+
+    /// Where a frame's time goes, measured rather than guessed.
+    ///
+    /// The gap between the wall clock around a render and the GPU's own pass
+    /// times is everything else: allocating the frame's uniform buffers and
+    /// bind groups, encoding, submitting, waiting, and copying the image back.
+    /// Those scale with different things, so varying one at a time tells them
+    /// apart — pixels move the readback, passes move the setup.
+    #[test]
+    #[ignore = "a measurement, not a check: run with --nocapture to read it"]
+    fn where_a_frame_spends_its_time() {
+        let renderer = PreviewRenderer::default();
+        // animated, which is the preview that is pipelined and so the one whose
+        // cost the frame budget is spent against, see ADR 0014
+        let gradient = r"
+struct Globals {
+    time: f32,
+    _pad: f32,
+    resolution: vec2<f32>,
+};
+
+@group(0) @binding(0) var<uniform> globals: Globals;
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(uv, fract(globals.time), 1.0);
+}
+";
+        let chain = |passes: usize| {
+            let mut chain = only(gradient);
+            while chain.len() < passes {
+                chain.push(inverting_from(chain.len() - 1));
+            }
+            chain
+        };
+        // the median of a run, after the pipelines and the pooled targets for
+        // this size are in hand, so neither compiling nor allocating is timed
+        let measure = |passes: &[Pass], size: (u32, u32)| {
+            for _ in 0_u8..3 {
+                renderer.render(passes, 0.0, size).unwrap();
+            }
+            let mut samples: Vec<(Duration, Duration)> = (0_u8..31)
+                .map(|frame| {
+                    let preview = renderer.render(passes, f32::from(frame), size).unwrap();
+                    let spans = preview
+                        .timings
+                        .expect("a collected frame reports its spans");
+                    assert!(!spans.is_empty(), "this GPU cannot time a pass");
+                    (preview.elapsed, spans.iter().sum())
+                })
+                .collect();
+            samples.sort_unstable();
+            let (elapsed, gpu) = samples[samples.len() / 2];
+            // the passes pipeline, so their spans can add up past the wall
+            // clock around all of them
+            (
+                millis(elapsed),
+                millis(gpu),
+                millis(elapsed.saturating_sub(gpu)),
+            )
+        };
+
+        println!("\n  pixels move the readback, passes do not");
+        println!(
+            "  {:>11}  {:>6}  {:>8}  {:>8}  {:>8}",
+            "size", "MB", "frame", "passes", "gap"
+        );
+        for size in [
+            (64, 64),
+            (512, 320),
+            (1024, 1024),
+            (2048, 1400),
+            (2048, 2048),
+        ] {
+            let one = chain(1);
+            let (elapsed, gpu, gap) = measure(&one, size);
+            let bytes = renderer.render(&one, 0.0, size).unwrap().readback_bytes;
+            println!(
+                "  {:>5}x{:<5}  {:>6.2}  {elapsed:>7.3}m  {gpu:>7.3}m  {gap:>7.3}m",
+                size.0,
+                size.1,
+                f64::from(bytes) / (1024.0 * 1024.0),
+            );
+        }
+
+        println!("\n  passes move the setup, pixels do not (1024x1024)");
+        println!(
+            "  {:>11}  {:>8}  {:>8}  {:>8}",
+            "passes", "frame", "passes", "gap"
+        );
+        for passes in [1, 2, 4, 8] {
+            let (elapsed, gpu, gap) = measure(&chain(passes), (1024, 1024));
+            println!("  {passes:>11}  {elapsed:>7.3}m  {gpu:>7.3}m  {gap:>7.3}m");
+        }
+        println!();
+    }
+
     #[test]
     fn a_graph_with_no_passes_is_not_a_render() {
         let error = PreviewRenderer::default()
@@ -1425,5 +1734,46 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
         // gpui reads these bytes in bgra order
         assert_eq!(red[..4], [0, 0, 255, 255], "params.red should fill it");
         assert_eq!(green[..4], [0, 255, 0, 255]);
+    }
+
+    /// The pipelining of ADR 0014. That a still graph is *not* a frame behind
+    /// is what `a_shader_reads_the_params_it_was_given` already asserts, since
+    /// it reads exact colours back one param change at a time.
+    #[test]
+    #[ignore = "requires a native GPU adapter"]
+    fn an_animated_preview_hands_back_the_frame_before_it() {
+        let source = r"
+struct Globals {
+    time: f32,
+    _pad: f32,
+    resolution: vec2<f32>,
+};
+
+@group(0) @binding(0) var<uniform> globals: Globals;
+
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(vec3<f32>(fract(globals.time)), 1.0);
+}
+";
+        let renderer = PreviewRenderer::default();
+        let passes = only(source);
+        let frame = |time: f32| {
+            renderer
+                .render(&passes, time, DEFAULT_SIZE)
+                .unwrap()
+                .image
+                .as_bytes(0)
+                .unwrap()
+                .to_vec()
+        };
+        // nothing was in flight, so the first call waits for its own frame
+        let cold = frame(0.25);
+        assert_eq!(
+            cold,
+            frame(0.75),
+            "the second call collects the first frame"
+        );
+        assert_ne!(cold, frame(0.75), "the third collects the second's");
     }
 }

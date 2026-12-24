@@ -9,7 +9,11 @@ use wgpu::{
     TextureDimension, TextureUsages, TextureView, TextureViewDescriptor,
 };
 
-use super::{compiler::Compiler, executor::FORMAT, images::Images};
+use super::{
+    compiler::Compiler,
+    executor::{FORMAT, InFlight, Timings},
+    images::Images,
+};
 
 pub(super) struct Gpu {
     pub(super) device: Device,
@@ -29,21 +33,27 @@ pub(super) struct Gpu {
     pub(super) tick: Option<f32>,
     /// What the graph's Image nodes decoded to, kept between frames.
     pub(super) images: Images,
+    /// The frame whose pixels are still on their way back, handed to whichever
+    /// render call comes next rather than waited on here
+    pub(super) flight: Mutex<Option<InFlight>>,
+    /// Query sets and their buffers, kept between frames rather than allocated
+    /// for each one
+    pub(super) spare: Mutex<Vec<Timings>>,
     pooled: Mutex<Option<(Extent3d, Targets)>>,
 }
 
-/// The textures the passes render into and the buffer the last of them is read
-/// back through.
+/// The textures the passes render into and the two buffers the last of them is
+/// read back through
 #[derive(Clone)]
 pub(super) struct Targets {
     pub(super) textures: Vec<Texture>,
-    pub(super) buffer: Buffer,
+    pub(super) buffers: [Buffer; 2],
 }
 
 /// Exclusive use of the pooled targets for one render.
 ///
-/// Holds the lock throughout, because wgpu rejects work against a buffer that
-/// is still mapped. On drop the targets return to the pool unless discarded.
+/// Holds the lock throughout, so two renders never encode into the same pass
+/// textures. On drop the targets return to the pool unless discarded.
 pub(super) struct Lease<'gpu> {
     slot: MutexGuard<'gpu, Option<(Extent3d, Targets)>>,
     size: Extent3d,
@@ -138,13 +148,15 @@ impl Gpu {
         let textures = (0..passes.max(1))
             .map(|index| self.texture(size, index))
             .collect();
-        let buffer = self.device.create_buffer(&BufferDescriptor {
-            label: Some("Rasterloom preview readback"),
-            size: readback,
-            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let buffers = [0, 1].map(|slot| {
+            self.device.create_buffer(&BufferDescriptor {
+                label: Some(&format!("Rasterloom preview readback {slot}")),
+                size: readback,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
-        Targets { textures, buffer }
+        Targets { textures, buffers }
     }
 }
 
@@ -211,6 +223,8 @@ impl Gpu {
             empty,
             tick,
             images: Images::default(),
+            flight: Mutex::default(),
+            spare: Mutex::default(),
             pooled: Mutex::default(),
         })
     }
