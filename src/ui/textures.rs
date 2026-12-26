@@ -59,7 +59,6 @@ impl Workspace {
         }
         self.record(Edit::Structure);
         self.read_images(window, cx);
-        // whatever slot reads this node now samples a different image
         self.republish(window, cx);
     }
 
@@ -99,13 +98,11 @@ impl Workspace {
             for (texture, path) in pending {
                 let renderer = Arc::clone(&renderer);
                 let reading = path.clone();
-                // decoding a photograph is not work for the frame's own thread
                 let read = cx
                     .background_spawn(async move { renderer.load_image(Path::new(&reading)) })
                     .await;
                 let settled = workspace.update(cx, |workspace, cx| {
-                    // the node may have been given another file, or deleted,
-                    // while this one was being read
+                    // The node may have changed or been deleted during decoding.
                     if workspace
                         .images
                         .get(&texture)
@@ -128,7 +125,6 @@ impl Workspace {
                     break;
                 }
             }
-            // the slots that were reading blank now have their pixels
             let _ = cx.update(|window, cx| {
                 workspace.update(cx, |workspace, cx| workspace.pass_changed(window, cx))
             });

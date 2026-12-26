@@ -38,7 +38,6 @@ impl Workspace {
                 &input,
                 window,
                 move |workspace, input, event, window, cx| {
-                    // a file dialog is holding a copy of the project to replace this one
                     if matches!(event, InputEvent::Change) && !workspace.file_busy {
                         let source = input.read(cx).value().to_string();
                         if workspace.project.set_pass_source(pass, source) {

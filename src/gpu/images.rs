@@ -14,23 +14,14 @@ use wgpu::{
 
 use super::context::Gpu;
 
-/// The largest image Rasterloom imports, a side.
-///
-/// A file names its own dimensions before a pixel of it is decoded, so one
-/// past this is refused there rather than after allocating for it. Refused
-/// rather than scaled down: an author who asked for a 12000 px texture is
-/// better told so than handed a quietly different one.
+/// Maximum width or height of an imported image in pixels.
 const IMAGE_MAX: u32 = 4096;
 
 /// The format imported pixels are uploaded in. Unorm rather than sRGB, so a
 /// shader samples the bytes the file holds, as it does a pass's own frame.
 const FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 
-/// What was decoded, by the file it came from.
-///
-/// An uploaded image outlives the frame that first asked for it: a preview
-/// re-renders many times a second, and decoding a photograph each time would
-/// cost more than every pass put together.
+/// Keeps uploaded images by path across preview frames.
 #[derive(Default)]
 pub(super) struct Images {
     held: Mutex<BTreeMap<PathBuf, Held>>,
@@ -41,10 +32,7 @@ struct Held {
 }
 
 impl Images {
-    /// Decode a file, upload it, and report what it holds.
-    ///
-    /// Reloads a file already held, since the point of asking again is that it
-    /// may have changed on disk.
+    /// Reloads the image from disk even when its path is already cached.
     pub(super) fn load(&self, gpu: &Gpu, path: &Path) -> Result<(u32, u32), String> {
         let (view, size) = decode(gpu, path)?;
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
@@ -74,10 +62,7 @@ impl Images {
     }
 }
 
-/// Read a file's pixels onto the GPU.
-///
-/// The file is untrusted: its dimensions are read first, so one that claims
-/// more than `IMAGE_MAX` a side is refused before anything is allocated for it.
+/// Checks dimensions before decoding to bound pixel allocation.
 fn decode(gpu: &Gpu, path: &Path) -> Result<(TextureView, (u32, u32)), String> {
     let named = || path.display().to_string();
     let reader = || {

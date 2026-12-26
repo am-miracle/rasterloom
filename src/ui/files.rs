@@ -67,20 +67,14 @@ impl Workspace {
                             workspace.saved_project = project.clone();
                             workspace.project = project;
                             workspace.path = path;
-                            // a graph that replaced another cannot be undone
-                            // back into it
                             workspace.history.reset(&workspace.project);
-                            // the fields and half-made wires held for the old
-                            // graph's cards are about its nodes, whatever ids
-                            // the new graph reuses
+                            // Clear interactions that still refer to nodes in the old graph.
                             workspace.forget_nodes();
                             let pass = workspace
                                 .project
                                 .output_node()
                                 .or_else(|| workspace.project.shaders().next().map(NodeId::Shader));
                             workspace.select_pass(pass, window, cx);
-                            // a reopened graph fills its image slots without
-                            // the author choosing the files again
                             workspace.read_images(window, cx);
                             workspace.queue_preview(window, cx);
                         }

@@ -25,8 +25,7 @@ pub(crate) struct Redo;
 pub(crate) const KEY_CONTEXT: &str = "Workspace";
 pub(crate) const BINDING_CONTEXT: &str = "Workspace && !Input";
 
-/// How many edits back the stack reaches. Each entry is a whole project,
-/// sources included, so the bound is memory rather than taste.
+/// Bounds memory use because each undo entry holds a full project.
 const DEPTH: usize = 64;
 /// How long a run of the same kind of edit keeps folding into one entry.
 const COALESCE: Duration = Duration::from_millis(600);
@@ -54,12 +53,8 @@ impl Edit {
     }
 }
 
-/// The projects an undo walks back through.
-///
-/// Edits are recorded after the fact rather than before: `held` is the project
-/// as the last recorded edit left it, and the next edit pushes that before
-/// taking its place. One call at the end of a handler then covers it, and a
-/// mutation the model refused records nothing, because nothing changed.
+/// Project snapshots recorded after each edit. `held` is the last recorded
+/// state and becomes the undo entry when the next edit changes the project.
 pub(crate) struct History {
     held: Project,
     done: Vec<Project>,
@@ -98,7 +93,6 @@ impl History {
             if self.done.len() > DEPTH {
                 self.done.remove(0);
             }
-            // the branch that was undone away from is no longer reachable
             self.undone.clear();
         }
         self.last = Some((edit, at));
@@ -187,7 +181,6 @@ mod tests {
     fn bound(stack: &[&str]) -> Option<&'static str> {
         let mut keymap = gpui::Keymap::default();
         keymap.add_bindings([
-            // what gpui-component binds for a text field
             gpui::KeyBinding::new("cmd-z", gpui_component::input::Undo, Some("Input")),
             gpui::KeyBinding::new("cmd-z", Undo, Some(BINDING_CONTEXT)),
         ]);
@@ -256,7 +249,6 @@ mod tests {
         assert!(history.can_undo(), "the first keystroke is its own entry");
     }
 
-    // two clicks on Add Node are two nodes to undo, however fast they came
     #[test]
     fn a_structural_edit_never_folds_into_the_one_before_it() {
         let start = Project::new();
@@ -297,7 +289,6 @@ mod tests {
         assert!(!history.can_redo());
     }
 
-    // the branch an undo stepped off is gone once the graph moves on
     #[test]
     fn an_edit_after_an_undo_drops_what_was_undone() {
         let start = Project::new();

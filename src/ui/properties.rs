@@ -7,11 +7,9 @@ use crate::{gpu::PREVIEW_FORMAT, graph::NodeId, state::Scale};
 use super::{ACCENT, BORDER, CONTROL, LABEL_SIZE, MUTED, PANEL, TEXT, Workspace};
 
 impl Workspace {
-    // choosing a target here is the same rewire as the canvas port dots
     fn target_select(&self, label: String, cx: &mut Context<'_, Self>) -> Div {
         let open = self.panel.target_menu;
         let connected = self.project.output_node();
-        // a compute pass may feed the Output too, and is shown colour-mapped
         let mut choices: Vec<(String, Option<NodeId>)> = self
             .project
             .shaders()
@@ -40,7 +38,6 @@ impl Workspace {
                     .bg(rgb(CONTROL))
                     .hover(|style| style.bg(rgb(BORDER)))
                     .text_color(rgb(if connected.is_some() { TEXT } else { MUTED }))
-                    // the target name is what gives way when the pane narrows
                     .child(div().min_w_0().truncate().child(label))
                     .child(super::icon("chevron_down", MUTED))
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -187,6 +184,4 @@ impl Workspace {
                     ),
             )
     }
-
-    // the pane reports its own size so the next frame is rendered to fit it
 }

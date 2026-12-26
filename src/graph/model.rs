@@ -30,7 +30,6 @@ pub(crate) type TextureId = u64;
 
 pub(crate) type Position = [f32; 2];
 
-// the Params block holds this many f32 slots, see ADR 0007
 pub(crate) const PARAMS_MAX: usize = 16;
 
 /// A shader reads the frames of other shaders on slots 1 through this one.
@@ -320,17 +319,12 @@ impl Project {
                 return Some(format!("{from} is connected to {to}, which is missing"));
             }
             let slots = match (from, to) {
-                // the Output shows a rendered frame, or a buffer coloured in
                 (NodeId::Shader(_) | NodeId::Compute(_), NodeId::Output)
-                // and both kinds of pass read the same Params block
                 | (NodeId::Uniform(_), NodeId::Shader(_) | NodeId::Compute(_)) => 0..=0,
-                // a shader samples another's frame on one of its texture slots
                 (NodeId::Shader(source), NodeId::Shader(sink)) if source != sink => {
                     1..=TEXTURES_MAX
                 }
-                // an imported image arrives on the same slots, already drawn
                 (NodeId::Texture(_), NodeId::Shader(_)) => 1..=TEXTURES_MAX,
-                // a buffer arrives past them, as a buffer and not a frame
                 (NodeId::Compute(_), NodeId::Shader(_)) => BUFFER_SLOT..=BUFFER_SLOT,
                 _ => return Some(format!("{from} cannot be connected to {to}")),
             };
@@ -344,7 +338,6 @@ impl Project {
                 return Some(format!("{from} feeds more than one pass"));
             }
         }
-        // an order to execute the passes in is the last thing a graph needs
         if let Err(tangle) = topo::order(self) {
             return Some(tangle.to_string());
         }
@@ -376,8 +369,7 @@ impl Project {
                 to: sink.0,
                 slot: sink.1,
             });
-            // one order for one graph, so an untouched project stays equal to
-            // the file it was opened from
+            // Keep edge order stable so an untouched graph compares equal after opening.
             self.edges
                 .sort_by_key(|edge| (edge.to, edge.slot, edge.from));
         }
@@ -447,7 +439,6 @@ impl Project {
         let from = uniform
             .filter(|id| self.uniforms.contains_key(id))
             .map(NodeId::Uniform);
-        // a uniform feeds one pass, so take it off the one it was feeding
         if let Some(NodeId::Uniform(id)) = from
             && let Some(previous) = self.uniform_target(id)
         {
@@ -489,7 +480,6 @@ impl Project {
                 }
                 Some(NodeId::Shader(source))
             }
-            // an image draws nothing, so it can close no loop
             Some(Frame::Image(texture)) if self.textures.contains_key(&texture) => {
                 Some(NodeId::Texture(texture))
             }
@@ -618,7 +608,6 @@ impl Project {
         if !self.contains(node) {
             return false;
         }
-        // back to the derived name, rather than storing an empty header
         if title.is_empty() {
             return self.titles.remove(&node).is_some();
         }
@@ -871,7 +860,6 @@ impl Project {
     }
 }
 
-// stagger new nodes down the canvas until the user drags them
 fn default_position(node: NodeId) -> Position {
     let step = |id: u64| f32::from(u8::try_from(id.saturating_sub(1) % 6).unwrap_or(0));
     match node {
@@ -893,8 +881,7 @@ fn is_identifier(name: &str) -> bool {
         && name != "_"
         && !name.starts_with("__")
         && !name.starts_with(PAD_PREFIX)
-        // naga's own list, so every name this accepts is one its parser does:
-        // it covers reserved words like `class` as well as the keywords
+        // Use Naga's list so name validation agrees with the shader parser.
         && !wgpu::naga::keywords::wgsl::RESERVED.contains(&name)
 }
 
@@ -1020,7 +1007,6 @@ mod tests {
         assert_eq!(project.input(second, 1), Some(Frame::Pass(1)));
         assert!(project.problem().is_none(), "{:?}", project.problem());
 
-        // slot 0 is the Params block, so a frame cannot arrive there
         assert!(!project.set_input(second, 0, Some(Frame::Pass(1))));
         assert!(!project.set_input(second, TEXTURES_MAX + 1, Some(Frame::Pass(1))));
         for slot in [0, TEXTURES_MAX + 1] {
@@ -1050,10 +1036,8 @@ mod tests {
             "an image is not a pass of its own"
         );
 
-        // and only onto a slot a shader has, like any other frame
         assert!(!project.set_input(1, 0, Some(Frame::Image(image))));
         assert!(!project.set_input(1, TEXTURES_MAX + 1, Some(Frame::Image(image))));
-        // a node that is not there feeds nothing
         assert!(!project.set_input(1, 2, Some(Frame::Image(image + 1))));
     }
 
@@ -1073,14 +1057,12 @@ mod tests {
             vec!["/tmp/noise.png"]
         );
 
-        // deleting the node takes the slot it fed with it
         assert!(project.set_input(1, 1, Some(Frame::Image(image))));
         project.remove_texture(image);
         assert_eq!(project.input(1, 1), None);
         assert_eq!(project.texture_paths().count(), 0);
     }
 
-    // an Image node reads nothing, so it takes no Params block either
     #[test]
     fn an_image_node_is_no_pass_to_attach_a_uniform_to() {
         let mut project = Project::new();
@@ -1101,7 +1083,6 @@ mod tests {
         assert!(project.set_input(third, 1, None));
         assert_eq!(project.input(third, 1), None);
         assert_eq!(project.input(third, 2), Some(Frame::Pass(second)));
-        // and clearing a slot that is already empty is not a change
         assert!(!project.set_input(third, 1, None));
     }
 
@@ -1146,7 +1127,6 @@ mod tests {
             Ok(vec![NodeId::Compute(compute), NodeId::Shader(1)])
         );
 
-        // a buffer is not a frame, so it never lands on a texture slot
         project.set_edge((NodeId::Shader(1), 1), Some(NodeId::Compute(compute)));
         assert!(project.problem().is_some(), "a buffer arrived as a frame");
     }

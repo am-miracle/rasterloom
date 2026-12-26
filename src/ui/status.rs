@@ -4,7 +4,6 @@ use gpui::{Context, Div, div, prelude::*, px, rgb};
 
 use super::{BORDER, CHROME, ERROR, MONO_FONT, MUTED, OK, SMALL_SIZE, Workspace};
 
-// the checkout this graph is being edited in, read once at startup
 pub(super) fn checkout_branch() -> Option<String> {
     let head = std::fs::read_to_string(".git/HEAD").ok()?;
     let name = head.trim().strip_prefix("ref: refs/heads/")?;
@@ -27,7 +26,6 @@ impl Workspace {
             .adapter()
             .unwrap_or("GPU starting…")
             .to_owned();
-        // the shader nodes plus the single output node
         let nodes = self.project.shaders().count() + 1;
         let file = self.path.as_deref().map(|path| {
             path.file_name()
@@ -35,7 +33,6 @@ impl Workspace {
                 .to_string_lossy()
                 .into_owned()
         });
-        // a preset arrives named but with no path of its own
         let document = match (self.project.name(), file) {
             (Some(name), Some(file)) => format!("{name} · {file}"),
             (Some(name), None) => name.to_owned(),
@@ -96,7 +93,6 @@ impl Workspace {
             )
             .child(dot())
             .child(div().truncate().min_w_0().child(gpu))
-            // nothing has been read back yet, so there is no size to report
             .children((self.readback_bytes > 0).then(dot))
             .children((self.readback_bytes > 0).then(|| {
                 format!(

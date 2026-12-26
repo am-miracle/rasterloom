@@ -38,7 +38,6 @@ const SLIDER_HEIGHT: f32 = 16.0;
 // the Output card shows the frame beside its port, so that row is taller
 const THUMB: [f32; 2] = [58.0, 40.0];
 const DOT: f32 = 9.0;
-// room to drop a card past the furthest one already placed
 const MARGIN: f32 = 180.0;
 const ZOOM_RANGE: [f32; 2] = [0.5, 2.0];
 const ZOOM_STEP: f32 = 0.2;
@@ -107,7 +106,6 @@ const IMAGE_IN: Port = Port {
     side: Side::In,
     row: 0,
 };
-// a compute pass hands its buffer on from the row a shader hands its frame on
 const BUFFER_OUT: Port = IMAGE_OUT;
 
 /// What both ends of a buffer connection are labelled with.
@@ -153,8 +151,6 @@ fn card_height(node: NodeId, count: usize) -> f32 {
             0 => ROW_HEIGHT,
             count => rows(count) * (ROW_HEIGHT + SLIDER_HEIGHT + 2.0 * ROW_GAP) - ROW_GAP,
         },
-        // a compute card lists its rows the same way a shader's does, and an
-        // image card is one such row
         NodeId::Shader(_) | NodeId::Compute(_) | NodeId::Texture(_) => {
             rows(count.max(1)) * (ROW_HEIGHT + ROW_GAP) - ROW_GAP
         }
@@ -323,8 +319,7 @@ impl Workspace {
         if self.file_busy {
             return;
         }
-        // the trailing graph_changed clears the preview the pass was feeding,
-        // so disconnecting here records nothing of its own
+        // Record the disconnection and deletion together in graph_changed.
         if self.project.output_node() == Some(NodeId::Compute(compute)) {
             self.project.connect_node(None);
         }
@@ -449,7 +444,6 @@ impl Workspace {
             Some(armed) if armed == (node, link) => {}
             Some((held, from)) => {
                 if !self.wire(held, from, node, link, window, cx) {
-                    // nothing joins those two, so take the click as a new start
                     self.armed = Some((node, link));
                 }
             }
@@ -472,7 +466,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        // the frame leaves a shader, so that end is the source either way
         let ends = [(one, from, other, to), (other, to, one, from)];
         for (source, out, sink, into) in ends {
             match (source, out, sink, into) {
@@ -826,9 +819,7 @@ impl Workspace {
                     .max(1);
                 params + self.open_slots(shader).count() + usize::from(self.offers_buffer(shader))
             }
-            // the file it reads, and what reading it came to
             NodeId::Texture(_) => 2,
-            // the ports, plus the row the element count sits on
             NodeId::Compute(compute) => {
                 self.project
                     .attached(NodeId::Compute(compute))
@@ -868,7 +859,6 @@ impl Workspace {
             .border_color(rgb(if self.is_selected(node) { edge } else { BORDER }))
             .bg(rgb(CARD))
             .shadow_md()
-            // the dots sit in the card's own space, over the header and body
             .children(
                 self.ports(node)
                     .into_iter()
@@ -1139,7 +1129,6 @@ impl Workspace {
             .size(px(DOT * self.zoom))
             .rounded_full()
             .border_1()
-            // an armed port is the one a second click wires to
             .border_color(rgb(if live || armed { ACCENT } else { BORDER }))
             .bg(rgb(if live {
                 ACCENT
@@ -1286,8 +1275,6 @@ impl Workspace {
             .py(px(BODY_PAD * zoom));
         let ports = self.ports(node);
         match node {
-            // inputs down the left, the image leaving from the right of the
-            // first row, as the mock-up lays them out
             NodeId::Shader(_) | NodeId::Compute(_) => body
                 .children(match node {
                     NodeId::Compute(compute) => Some(self.element_row(compute, cx)),
@@ -1498,7 +1485,6 @@ impl Workspace {
             )
     }
 
-    // one button, as when a graph held one kind of node, now that it picks
     fn add_node(&self, cx: &mut Context<'_, Self>) -> Div {
         let open = self.add_menu;
         let choices: [(&'static str, Kind); 4] = [
@@ -1569,8 +1555,7 @@ impl Workspace {
         for (from, to, slot) in self.project.connections() {
             let out = self.project.position(from);
             let into = self.project.position(to);
-            // a Params block shows a wire per param, so the names on one card
-            // line up with the same names on the other
+            // Draw one wire per parameter even though the graph stores one block connection.
             let rows = match from {
                 NodeId::Uniform(uniform) => self.project.params(uniform).len().max(1),
                 _ => 1,
@@ -1578,8 +1563,6 @@ impl Workspace {
             for row in 0..rows {
                 let (leaves, arrives) = match from {
                     NodeId::Uniform(_) => (Port::at(Side::Out, row), Port::at(Side::In, row)),
-                    // a frame or a buffer arrives on the row its slot is
-                    // shown on
                     _ => (
                         IMAGE_OUT,
                         self.port_of(to, arriving(slot)).unwrap_or(IMAGE_IN),
@@ -1679,7 +1662,6 @@ impl Workspace {
                                 .children(nodes.into_iter().map(|node| self.node_card(node, cx))),
                         ),
                 )
-                // the controls stay put while the graph scrolls under them
                 .children(self.armed.map(|_| {
                     div()
                         .absolute()
@@ -1705,8 +1687,6 @@ impl Workspace {
 mod tests {
     use super::*;
 
-    // a card taller than the pane is reached by scrolling, so the graph has to
-    // be laid out past its last row
     #[test]
     fn a_card_is_as_tall_as_the_rows_it_lays_out() {
         for node in [NodeId::Shader(1), NodeId::Uniform(1), NodeId::Output] {

@@ -95,7 +95,6 @@ pub(super) fn paint_wire(
     const SPACING: f32 = 0.4;
 
     let thickness = (1.8 * zoom).max(1.2);
-    // horizontal tangents, so the wire meets each dot flat
     let reach = ((end.x - start.x).abs() * 0.6).clamp(REACH_RANGE[0], REACH_RANGE[1]) * zoom;
     let curve = [
         start,
@@ -141,7 +140,6 @@ pub(super) fn paint_wire(
 mod tests {
     use super::*;
 
-    // painting only the visible part must not shift the dots under the cards
     #[test]
     fn a_scrolled_grid_keeps_the_lattice_it_was_laid_out_on() {
         for zoom in [0.5, 1.0, 2.0] {
@@ -172,7 +170,6 @@ mod tests {
             assert!(first.is_finite() && first < step, "{from}: {first}");
             assert!(count > 0 && count < 40, "{from}: {count}");
         }
-        // and a span with nothing to paint in it asks for no dots at all
         assert_eq!(dots(0.0, 0.0, step).1, 0);
         assert_eq!(dots(0.0, -10.0, step).1, 0);
         assert_eq!(dots(f32::NAN, 640.0, step).1, 0);

@@ -13,9 +13,7 @@ use super::model::{Project, VERSION};
 impl Project {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let mut project = Self::validate(serde_json::from_slice(&fs::read(path)?)?)?;
-        // a project file names its images beside itself; the running app wants
-        // them wherever it was started from, so they are resolved on the way in
-        // and made relative again on the way out
+        // Resolve project-relative image paths before handing the graph to the app.
         if let Some(base) = parent(path) {
             for stored in project.texture_paths_mut() {
                 let path = PathBuf::from(&stored);
@@ -52,8 +50,6 @@ impl Project {
         }
         // write beside the project so the final rename is atomic
         let parent = parent(path);
-        // relative to the project wherever it can be, so a graph and its images
-        // move together
         let mut portable = self.clone();
         if let Some(base) = parent {
             for stored in portable.texture_paths_mut() {
@@ -104,8 +100,6 @@ mod tests {
         assert_eq!(reopened.output(), Some(second));
     }
 
-    // a graph and the images beside it move together, so the file stores the
-    // way there from itself rather than from whoever saved it
     #[test]
     fn an_image_beside_the_project_is_stored_relative_to_it() {
         let directory = tempfile::tempdir().unwrap();
@@ -159,7 +153,6 @@ mod tests {
         assert_eq!(project.position(NodeId::Shader(1)), [12.0, 34.0]);
         assert_eq!(project.position(NodeId::Output), [56.0, 78.0]);
 
-        // and the upgrade is what gets written back, not the version 1 fields
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("graph.json");
         project.save(&path).unwrap();
@@ -172,12 +165,10 @@ mod tests {
     fn a_version_1_project_still_has_to_connect_a_shader_that_exists() {
         let dangling = Project::parse(r#"{ "version": 1, "shaders": { "1": "" }, "output": 2 }"#);
         assert!(dangling.is_err());
-        // and a file from a newer build says so rather than losing what it holds
         let newer = format!(r#"{{ "version": {}, "shaders": {{}} }}"#, VERSION + 1);
         assert!(Project::parse(&newer).is_err());
     }
 
-    // version 3 only added slots a version 2 file never used
     #[test]
     fn a_version_2_project_opens_as_it_was_written() {
         let project = Project::parse(
@@ -192,7 +183,6 @@ mod tests {
         assert_eq!(project.passes(), Ok(vec![NodeId::Shader(1)]));
     }
 
-    // version 4 only added compute nodes a version 3 file never held
     #[test]
     fn the_compute_preset_shows_the_buffer_its_kernel_fills() {
         let preset = include_str!("../../assets/presets/03_compute_noise.json");
@@ -273,8 +263,6 @@ mod tests {
         );
         assert_eq!(project.params_for(NodeId::Shader(2)).len(), 1);
 
-        // and it is written back exactly as it is bundled, so loading a preset
-        // and saving it is not an edit
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("graph.json");
         project.save(&path).unwrap();

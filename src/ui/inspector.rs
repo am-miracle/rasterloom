@@ -14,7 +14,6 @@ use crate::{
 
 use super::{BORDER, Edit, MONO_FONT, MUTED, SMALL_SIZE, Workspace, viewport::Start};
 
-// a slider crosses its range in this many positions
 const STEPS: f32 = 200.0;
 
 /// Where a value sits on its slider, from 0 to 1.
@@ -108,7 +107,6 @@ impl Workspace {
             })
             .collect();
         self.controls = controls;
-        // the fields a rename was pointing at have just been replaced
         self.renaming = None;
         cx.notify();
     }
@@ -143,7 +141,6 @@ impl Workspace {
         self.record(Edit::Structure);
         self.rebuild_controls(window, cx);
         self.params_changed(uniform, window, cx);
-        // a fresh param is called `p3`, so it is added ready to be named
         let slot = self.project.params(uniform).len().saturating_sub(1);
         self.start_rename(Rename::Param(uniform, slot), window, cx);
     }
@@ -217,22 +214,17 @@ fn slider_row(
             .default_value(fraction(param))
     });
     let renamed = cx.subscribe_in(&name, window, move |workspace, input, event, _, cx| {
-        // a file dialog is holding a copy of the project to replace this one
         if workspace.file_busy {
             return;
         }
         match event {
             InputEvent::Change => {
                 let typed = input.read(cx).value().to_string();
-                // a refused name leaves the stored one in place, which is what
-                // marks the field as unusable
                 if workspace.project.rename_param(uniform, slot, &typed) {
                     workspace.record(Edit::ParamName(uniform, slot));
                 }
                 cx.notify();
             }
-            // a refused name keeps the field open, red, rather than vanishing
-            // with what was typed into it
             InputEvent::PressEnter { .. } | InputEvent::Blur => {
                 // only this field closes its own rename: a blur can arrive
                 // after the next field has opened
@@ -248,7 +240,6 @@ fn slider_row(
     });
     let moved = cx.subscribe_in(&value, window, move |workspace, _, event, window, cx| {
         let SliderEvent::Change(moved) = event;
-        // a file dialog is holding a copy of the project to replace this one
         if workspace.file_busy {
             return;
         }
@@ -296,7 +287,6 @@ mod tests {
         assert_eq!((lopsided.max - lopsided.min), 1.0, "the span rounds away");
         assert_eq!(value_at(&lopsided, 1.0), 1.0e-8);
         assert_eq!(value_at(&lopsided, 0.0), -1.0);
-        // and in between it still interpolates
         assert_eq!(value_at(&param(1.0, 20.0, 6.0), 0.5), 10.5);
     }
 
@@ -309,7 +299,6 @@ mod tests {
         for param in params {
             assert!((value_at(param, 0.0) - param.min).abs() < f32::EPSILON);
             assert!((value_at(param, 1.0) - param.max).abs() < 1.0e-5);
-            // and a stored value sits where its own position puts it
             let round_trip = value_at(param, fraction(param));
             assert!((round_trip - param.value).abs() < 1.0e-5, "{param:?}");
         }

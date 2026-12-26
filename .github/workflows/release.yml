@@ -4,7 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  # so the build can be exercised without cutting a tag; no release is made
   workflow_dispatch:
 
 permissions:
@@ -55,8 +54,6 @@ jobs:
           done
           echo "version=$(rustc -V | tr -d ' ()')" >> "$GITHUB_OUTPUT"
 
-      # keyed on the compiler too, so a toolchain bump does not reuse objects
-      # built by the one before it
       - uses: actions/cache@v4
         with:
           path: |
