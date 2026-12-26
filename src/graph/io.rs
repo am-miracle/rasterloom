@@ -140,10 +140,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "a position is stored verbatim, so it comes back bit for bit"
-    )]
     fn a_version_1_project_keeps_its_output_and_its_cards() {
         let project = Project::parse(
             r#"{
@@ -156,8 +152,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(project.output(), Some(1));
-        assert_eq!(project.position(NodeId::Shader(1)), [12.0, 34.0]);
-        assert_eq!(project.position(NodeId::Output), [56.0, 78.0]);
+        assert_eq!(
+            project.position(NodeId::Shader(1)).map(f32::to_bits),
+            [12.0_f32, 34.0].map(f32::to_bits)
+        );
+        assert_eq!(
+            project.position(NodeId::Output).map(f32::to_bits),
+            [56.0_f32, 78.0].map(f32::to_bits)
+        );
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("graph.json");

@@ -1191,16 +1191,16 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "clamping to a range endpoint lands on it exactly"
-    )]
     fn a_param_holds_the_range_its_slider_was_built_from() {
         let mut project = Project::new();
         let block = project.add_uniform().unwrap();
         assert!(project.add_param(block));
         assert!(project.set_param_value(block, 0, 4.0));
-        assert_eq!(project.params(block)[0].value, 1.0, "clamped to max");
+        assert_eq!(
+            project.params(block)[0].value.to_bits(),
+            1.0_f32.to_bits(),
+            "clamped to max"
+        );
         assert!(
             !project.set_param_value(block, 0, 2.0),
             "it is already at the top, so this is not an edit"

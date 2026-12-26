@@ -616,19 +616,11 @@ impl Workspace {
     /// shader it feeds label their ports with: the block arrives as one
     /// connection, and these are what it holds.
     fn block_names(&self, uniform: Option<UniformId>) -> Vec<String> {
-        let names: Vec<String> = uniform
-            .map(|uniform| {
-                self.project
-                    .params(uniform)
-                    .iter()
-                    .map(|param| param.name.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if names.is_empty() {
+        let params = uniform.map_or(&[][..], |uniform| self.project.params(uniform));
+        if params.is_empty() {
             vec!["params".to_owned()]
         } else {
-            names
+            params.iter().map(|param| param.name.clone()).collect()
         }
     }
 

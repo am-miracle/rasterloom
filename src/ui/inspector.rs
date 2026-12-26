@@ -278,16 +278,19 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "an end of the slider hands back a stored bound, not a sum"
-    )]
     fn a_slider_end_hands_back_its_bound_however_lopsided_the_range() {
         let lopsided = param(-1.0, 1.0e-8, 0.0);
-        assert_eq!((lopsided.max - lopsided.min), 1.0, "the span rounds away");
-        assert_eq!(value_at(&lopsided, 1.0), 1.0e-8);
-        assert_eq!(value_at(&lopsided, 0.0), -1.0);
-        assert_eq!(value_at(&param(1.0, 20.0, 6.0), 0.5), 10.5);
+        assert_eq!(
+            (lopsided.max - lopsided.min).to_bits(),
+            1.0_f32.to_bits(),
+            "the span rounds away"
+        );
+        assert_eq!(value_at(&lopsided, 1.0).to_bits(), lopsided.max.to_bits());
+        assert_eq!(value_at(&lopsided, 0.0).to_bits(), lopsided.min.to_bits());
+        assert_eq!(
+            value_at(&param(1.0, 20.0, 6.0), 0.5).to_bits(),
+            10.5_f32.to_bits()
+        );
     }
 
     // dragging `scale` fully left used to land on 1.045, not its own minimum
