@@ -105,8 +105,7 @@ pub(crate) struct Workspace {
     pub(crate) frame_rate: Option<(f32, f32)>,
     pub(crate) rendering: bool,
     pub(crate) preview_pane: Rc<Cell<(u32, u32)>>,
-    // what the next frame renders, read afresh by a running render so a slider
-    // does not have to replace the task that would publish it
+    // An active render reads the latest plan without restarting its task.
     pub(crate) preview_passes: Rc<RefCell<Vec<Pass>>>,
     pub(crate) preview_size: (u32, u32),
     pub(crate) readback_bytes: u32,
@@ -125,13 +124,10 @@ pub(crate) struct Workspace {
     // the canvas reports where it was painted so drags can work in its space
     pub(crate) canvas_origin: Rc<Cell<Point<Pixels>>>,
     pub(crate) dragged: Option<(NodeId, Point<Pixels>)>,
-    // the port a second click wires to, so a shader can be told which of its
-    // inputs a frame arrives on
     pub(crate) armed: Option<(NodeId, Link)>,
     pub(crate) zoom: f32,
     pub(crate) menu: Option<Menu>,
     pub(crate) add_menu: bool,
-    // the card whose own menu is open, at most one across the canvas
     pub(crate) card_menu: Option<NodeId>,
     pub(crate) panel: PreviewPanel,
     pub(crate) branch: Option<String>,

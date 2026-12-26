@@ -14,15 +14,12 @@ use super::{
 
 impl Workspace {
     fn menu_items(&self, menu: Menu) -> Vec<(&'static str, Action, Control)> {
-        // a command that acts on the selection is only offered while a shader
-        // is what the canvas has highlighted
         let selected = self.selected();
         let on_shader = if selected.is_some() {
             Control::Active
         } else {
             Control::Disabled
         };
-        // the Output reads a compute pass as readily as a shader
         let pass = self.selected_pass();
         let on_pass = if pass.is_some() {
             Control::Active
@@ -59,8 +56,6 @@ impl Workspace {
                     on_shader,
                 ),
             ],
-            // the bundled graphs are file actions like Open, so they are a
-            // menu of them rather than a chip a preset
             Menu::Preset => PRESETS
                 .iter()
                 .map(|(label, source)| (*label, Action::File(FileAction::Preset(source)), always))
@@ -96,7 +91,6 @@ impl Workspace {
             Action::Undo => self.undo(window, cx),
             Action::Redo => self.redo(window, cx),
             Action::RemoveShader(None) => cx.notify(),
-            // an unsaved graph prompts first
             Action::Quit => {
                 if self.can_close(window, cx) {
                     cx.quit();

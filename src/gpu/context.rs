@@ -81,7 +81,6 @@ impl Drop for Lease<'_> {
 }
 
 impl Gpu {
-    // reallocating these every frame costs more than the draw does
     /// A buffer a compute pass fills, one `f32` per element. Not pooled: its
     /// size follows the pass's element count rather than the pane.
     pub(super) fn storage(&self, index: usize, elements: u32) -> Buffer {
@@ -109,8 +108,6 @@ impl Gpu {
     pub(super) fn lease(&self, size: Extent3d, passes: usize, readback: u64) -> Lease<'_> {
         let mut slot = self.pooled.lock().unwrap_or_else(PoisonError::into_inner);
         let targets = match slot.take() {
-            // a graph that grew a pass keeps what it had and adds to it; one
-            // that lost a pass keeps the spare for the next time it grows
             Some((pooled_size, mut targets)) if pooled_size == size => {
                 let held = targets.textures.len();
                 targets
@@ -166,8 +163,6 @@ impl Gpu {
         let adapter =
             pollster::block_on(instance.request_adapter(&RequestAdapterOptions::default()))
                 .map_err(|error| format!("No GPU adapter available: {error}"))?;
-        // an adapter without timestamps still renders, it just cannot say how
-        // long a pass took, so the feature is asked for only where it exists
         let timed = adapter.features().contains(Features::TIMESTAMP_QUERY);
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             required_features: if timed {

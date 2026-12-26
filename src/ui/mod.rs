@@ -29,7 +29,6 @@ pub(crate) use canvas::Link;
 pub(crate) use edits::{BINDING_CONTEXT, Edit, History, KEY_CONTEXT, Redo, Undo};
 pub(crate) use toolbar::Menu;
 
-// surfaces, deepest first
 const CHROME: u32 = 0x0d_1117;
 const SURFACE: u32 = 0x11_151c;
 const PANEL: u32 = 0x16_1b22;
@@ -46,7 +45,6 @@ const OK: u32 = 0x22_c55e;
 // the palette names no failure colour; this is its family's red
 const ERROR: u32 = 0xf8_7171;
 
-// each node kind gets its own header tint and edge
 const SHADER_TINT: u32 = 0x24_3a43;
 const SHADER_EDGE: u32 = 0x2d_d4bf;
 const OUTPUT_TINT: u32 = 0x31_2a4e;

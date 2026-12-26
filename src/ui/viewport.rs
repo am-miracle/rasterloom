@@ -28,7 +28,6 @@ pub(super) enum Start {
     Immediate,
 }
 
-// settle after a burst of keystrokes before recompiling
 const DEBOUNCE: Duration = Duration::from_millis(160);
 const FRAME: Duration = Duration::from_millis(33);
 
@@ -177,7 +176,6 @@ impl Workspace {
     ) {
         let connected = match self.publish_passes() {
             Ok(passes) => passes,
-            // the canvas refuses to build one, so this is a file that held one
             Err(tangle) => {
                 self.preview_task = None;
                 self.rendering = false;
@@ -190,7 +188,6 @@ impl Workspace {
         // hidden: still compile for the diagnostic, but render no frames
         if !self.panel.visible {
             self.frame_rate = None;
-            // nothing is being drawn, so the cards have nothing left to report
             self.timings.clear();
             self.renderer.forget_frame();
             self.rendering = false;
@@ -220,7 +217,6 @@ impl Workspace {
         let clock = self.clock;
         let pane = Rc::clone(&self.preview_pane);
         let live = Rc::clone(&self.preview_passes);
-        // replacing the task cancels the previous preview update
         self.preview_task = Some(cx.spawn_in(window, async move |workspace, cx| {
             if start == Start::Debounced {
                 cx.background_executor().timer(DEBOUNCE).await;
@@ -249,7 +245,6 @@ impl Workspace {
                                 workspace.preview_size = preview.size;
                                 workspace.readback_bytes = preview.readback_bytes;
 
-                                // a frame already reported on says nothing
                                 if let Some(spans) = &preview.timings {
                                     workspace.timings = timed(&workspace.preview_order, spans);
                                 }
@@ -272,8 +267,7 @@ impl Workspace {
                 if shown.is_err() {
                     break;
                 }
-                // a resize or a slider mid-render still owes one frame of what
-                // it changed to
+                // Edits made during a render still need a frame after it finishes.
                 if !animated && pane.get() == size && *live.borrow() == drawn {
                     let _ = workspace.update(cx, |workspace, _| workspace.rendering = false);
                     break;
@@ -288,7 +282,6 @@ impl Workspace {
         cx.notify();
     }
 
-    // the next frame renders at the size this reports
     fn measure_pane(&self, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let pane = Rc::clone(&self.preview_pane);
         let workspace = cx.entity().downgrade();
@@ -456,8 +449,6 @@ mod tests {
         assert_eq!(blamed_at(&order, Some(0)), Some(NodeId::Compute(1)));
         assert_eq!(blamed_at(&order, Some(2)), Some(NodeId::Shader(1)));
         assert_eq!(blamed_at(&order, None), None, "no pass failed");
-        // the colour map is appended past the chain and stands for the pass
-        // whose buffer it shows
         assert_eq!(blamed_at(&order, Some(3)), Some(NodeId::Shader(1)));
         assert_eq!(blamed_at(&[], Some(0)), None);
     }
@@ -469,7 +460,6 @@ mod tests {
         let cards = timed(&order, &spans);
         assert_eq!(cards.get(&NodeId::Compute(1)), Some(&spans[0]));
         assert_eq!(cards.get(&NodeId::Shader(1)), Some(&spans[1]));
-        // an adapter that cannot measure a pass leaves every card bare
         assert!(timed(&order, &[]).is_empty());
     }
 

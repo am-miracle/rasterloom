@@ -49,7 +49,6 @@ pub(super) const GLOBALS_SIZE: u64 = GLOBALS_BYTES as u64;
 )]
 pub(super) const PARAMS_SIZE: u64 = PARAMS_BYTES as u64;
 
-// an animated shader asks for the same pipeline 30 times a second
 const CACHE_LIMIT: usize = 32;
 
 /// What a compute pass's dispatch covers when its WGSL does not say.
@@ -60,7 +59,6 @@ pub(crate) const COMPUTE_ENTRY: &str = "cs_main";
 #[derive(Clone)]
 pub(super) struct Shader {
     pub(super) pipeline: RenderPipeline,
-    // a shader that binds Globals gets an advancing clock, see ADR 0006
     pub(super) animated: bool,
 }
 
@@ -84,9 +82,7 @@ pub(super) struct Compiler {
     kernels: Mutex<HashMap<String, Kernel>>,
 }
 
-// a uniform block a stage may read, declared or not, see ADR 0005. Compute
-// passes read the same two blocks at the same addresses, so the visibility is
-// the one thing they do not have to redeclare.
+// Fragment and compute stages share the same uniform bindings.
 fn uniform_entry(binding: u32, size: u64) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
         binding,
@@ -100,8 +96,7 @@ fn uniform_entry(binding: u32, size: u64) -> BindGroupLayoutEntry {
     }
 }
 
-// a frame a pass may sample, bound whether the shader declares it or not: the
-// slots a graph leaves empty carry a blank texture so the layout never changes
+// Bind blank textures for unused slots to keep the layout fixed.
 fn texture_entry(binding: u32) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
         binding,
@@ -115,11 +110,7 @@ fn texture_entry(binding: u32) -> BindGroupLayoutEntry {
     }
 }
 
-// the buffer a compute pass fills, bound to every pass whether it reaches for
-// one or not, so a pass's own group 2 is there at the address it declares.
-// Each layout names only the stage that uses it: a writable buffer visible to
-// the fragment stage asks for FRAGMENT_WRITABLE_STORAGE, which an adapter can
-// run compute perfectly well without
+// Limit storage visibility to the consuming stage. Fragment write access requires FRAGMENT_WRITABLE_STORAGE.
 fn storage_entry(access: Access) -> BindGroupLayoutEntry {
     let (visibility, read_only) = match access {
         Access::Fills => (ShaderStages::COMPUTE, false),
@@ -175,8 +166,7 @@ impl Compiler {
             bind_group_layouts: &[Some(&uniforms), Some(&inputs), Some(&reads)],
             immediate_size: 0,
         });
-        // the frames at group 1 go unread by a compute pass, but a bind group
-        // cannot be skipped to reach the buffer at group 2
+        // Compute passes must bind group 1 to reach storage at group 2.
         let compute_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("Rasterloom compute layout"),
             bind_group_layouts: &[Some(&uniforms), Some(&inputs), Some(&fills)],
@@ -272,7 +262,6 @@ impl Compiler {
             return Ok(shader);
         }
 
-        // catch shader errors so the editor can show them
         let shader_scope = device.push_error_scope(ErrorFilter::Validation);
         let fragment = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("Fragment Shader"),
@@ -317,8 +306,7 @@ impl Compiler {
             animated: binds_globals(source),
         };
         if let Ok(mut cache) = self.compiled.lock() {
-            // drafts accumulate a pipeline per keystroke; start over rather than
-            // track which of them the user is still editing
+            // Bound cache growth from drafts compiled on each edit.
             if cache.len() >= CACHE_LIMIT {
                 cache.clear();
             }
@@ -487,8 +475,6 @@ mod tests {
         assert!(!declares(&[]), "an empty struct does not parse");
     }
 
-    // the layout binds a frame a slot whether the shader declares it or not,
-    // so what the card offers to paste has to parse and match that layout
     #[test]
     fn every_frame_declaration_parses_at_the_binding_it_is_bound_to() {
         assert_eq!(inputs_declaration(&[]), None, "no slot, nothing to declare");
@@ -517,12 +503,9 @@ mod tests {
             );
             assert!(declaration.contains(SAMPLER_NAME) && declaration.contains(INPUT_PREFIX));
         }
-        // a slot asked for twice is declared once, since WGSL would refuse it
         assert_eq!(inputs_declaration(&[1, 1]), inputs_declaration(&[1]));
     }
 
-    // group 2 is bound to every pass, so the declaration the card copies has
-    // to land at the address the layout holds the buffer at
     #[test]
     fn the_buffer_declaration_parses_at_the_binding_it_is_bound_to() {
         for access in [Access::Fills, Access::Reads] {
@@ -545,8 +528,6 @@ mod tests {
         );
     }
 
-    // the dispatch count is derived from this, so a kernel that declares a
-    // width other than the default has to be read rather than assumed
     #[test]
     fn a_kernel_dispatches_in_the_groups_it_declares() {
         let kernel = |width: &str, entry: &str| {
@@ -563,8 +544,6 @@ mod tests {
             "a pass with no compute stage falls back"
         );
 
-        // the pipeline runs cs_main, so another stage's width is not the one
-        // the dispatch is counted in
         let several = format!(
             "{}\n{}",
             kernel("8", "helper"),
@@ -572,8 +551,6 @@ mod tests {
         );
         assert_eq!(workgroup_size(&several), Ok(128), "{several}");
 
-        // an override is not known until the pipeline is built, so dispatching
-        // the declared width would be a guess
         let overridden = format!(
             "override width: u32 = 64u;\n{}",
             kernel("width", COMPUTE_ENTRY)
@@ -586,7 +563,6 @@ mod tests {
         for name in ["class", "Self", "NULL", "let", "fn", "virtual"] {
             assert!(!declares(&[name]), "naga reserves {name}");
         }
-        // a param could otherwise take the name generated padding wants
         assert!(!declares(&["_pad1"]), "one param pads with _pad1");
     }
 }

@@ -35,20 +35,13 @@ const ROW_ALIGN: u32 = 256;
 const SIZE_RANGE: [u32; 2] = [64, 2048];
 pub(crate) const DEFAULT_SIZE: (u32, u32) = (512, 320);
 
-/// What one pass of the chain does, and what it reads to do it.
-///
-/// Every index here points at an earlier entry of the same list, which is what
-/// makes the order the graph was sorted into the contract between `graph::topo`
-/// and this module.
-/// What arrives on one of a pass's texture slots.
+/// A texture input. Pass indices refer to earlier entries in execution order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Source {
     /// Nothing, so the slot reads a blank frame.
     #[default]
     Blank,
-    /// What an earlier pass of this same chain rendered.
     Pass(usize),
-    /// An imported image, named by the file it was decoded from.
     Image(PathBuf),
 }
 
@@ -84,7 +77,6 @@ pub(crate) struct Pass {
 }
 
 impl Pass {
-    /// What this pass samples, empty for a compute pass.
     fn inputs(&self) -> &[Source] {
         match &self.stage {
             Stage::Render { inputs, .. } => inputs,
@@ -92,7 +84,6 @@ impl Pass {
         }
     }
 
-    /// The pass whose buffer this one reaches for, if any.
     fn buffer(&self) -> Option<usize> {
         match self.stage {
             Stage::Render { buffer, .. } => buffer,
@@ -251,8 +242,7 @@ fn globals(time: f32, size: (u32, u32)) -> [u8; GLOBALS_BYTES] {
     bytes
 }
 
-// slot order is the order the inspector declares the struct in, and a shader
-// reading fewer slots than the block carries is still valid
+// Keep values in the order used by the generated Params struct.
 fn params(params: &[Param]) -> [u8; PARAMS_BYTES] {
     let mut bytes = [0; PARAMS_BYTES];
     for (slot, param) in params.iter().take(PARAMS_MAX).enumerate() {
@@ -262,7 +252,6 @@ fn params(params: &[Param]) -> [u8; PARAMS_BYTES] {
     bytes
 }
 
-// rows leave the GPU padded; copy them back down to a tight rgba image
 fn tighten(padded: &[u8], row_bytes: u32, padded_row: u32, height: u32) -> Vec<u8> {
     let row = usize::try_from(row_bytes).unwrap_or(0);
     let stride = usize::try_from(padded_row).unwrap_or(0);
@@ -357,8 +346,7 @@ impl InFlight {
         }
         let timings = match (self.timings.take(), self.tick) {
             (Some(timings), Some(tick)) => Some(folded(timings.finish(gpu, tick), self.asked)),
-            // a set exists only where the GPU can time a pass, so this cannot
-            // be reached; its map is outstanding, so the set is dropped
+            // Drop the query set with its map still pending.
             (Some(_), None) => Some(Vec::new()),
             // reported already, by the collect that first read this frame
             (None, _) => None,
@@ -373,8 +361,6 @@ impl InFlight {
     }
 }
 
-// a pass names itself in whatever it failed at, so the diagnostic points at a
-// card rather than at the graph
 fn failed(at: usize, pass: &Pass, error: String) -> Failure {
     Failure {
         at: Some(at),
@@ -471,8 +457,6 @@ fn input_bindings<'frames>(
         resource: BindingResource::Sampler(&gpu.sampler),
     });
     for slot in 0..slots {
-        // a slot whose image failed to decode reads blank, with the error
-        // already on the card that named the file
         let frame = match pass.inputs().get(slot) {
             Some(Source::Pass(index)) => rendered.get(*index),
             Some(Source::Image(path)) => imported.get(path),
@@ -480,7 +464,6 @@ fn input_bindings<'frames>(
         }
         .unwrap_or(&gpu.blank);
         entries.push(BindGroupEntry {
-            // slot 0 is the Params block, so the frames start at binding 1
             binding: u32::try_from(slot + 1).unwrap_or(1),
             resource: BindingResource::TextureView(frame),
         });
@@ -533,7 +516,6 @@ const SPARE_TIMINGS: usize = 2;
 
 impl Timings {
     fn new(gpu: &Gpu, passes: usize) -> Option<Self> {
-        // a begin and an end stamp a pass
         let count = u32::try_from(passes).ok()?.checked_mul(2)?;
         let mut spare = gpu
             .spare
@@ -542,7 +524,6 @@ impl Timings {
         if let Some(at) = spare.iter().position(|held| held.count == count) {
             return Some(spare.swap_remove(at));
         }
-        // a graph that changed shape will not reach for the old size again
         spare.clear();
         drop(spare);
         Self::allocate(gpu, count)
@@ -602,7 +583,6 @@ impl Timings {
                 self.read.unmap();
                 spans
             }
-            // the map was refused, so nothing is mapped and the set is clean
             Some(Ok(Err(_))) | None => Vec::new(),
             Some(Err(_)) => return Vec::new(),
         };
@@ -650,9 +630,7 @@ fn show(
     flight: &mut Option<InFlight>,
     mut submitted: InFlight,
 ) -> Result<Shown, String> {
-    // a still graph is drawn once an edit, so there is no later call to collect
-    // this frame on: handing back the one before it would leave the preview an
-    // edit behind for as long as the graph stands still
+    // Static previews render once per edit, so collect the current frame.
     if !submitted.animated {
         drop(flight.take());
         return submitted.collect(gpu, After::Unmap);
@@ -817,8 +795,7 @@ fn encode(
         let written = Written {
             globals: held.globals,
             params: &held.params[index],
-            // a pass only ever reads what came before it, so nothing this
-            // encoder writes is read while it is being written
+            // Inputs come from earlier passes, so no target is sampled while it is written.
             read: &held.views[..index],
             filled: held.filled,
             imported: held.imported,
@@ -887,8 +864,6 @@ fn render(
     let readback_bytes = padded_row * height;
 
     let (globals_block, params_blocks) = blocks(gpu, passes, time, (width, height));
-    // a buffer sits at the index of the pass that fills it, which is what a
-    // later pass reaching for one names
     let filled: Vec<Option<wgpu::Buffer>> = passes
         .iter()
         .enumerate()
@@ -903,7 +878,6 @@ fn render(
         height,
         depth_or_array_layers: 1,
     };
-    // the same pane size comes back every frame, so keep the targets around
     let mut lease = gpu.lease(size, passes.len(), u64::from(readback_bytes));
     let Targets { textures, buffers } = lease.targets().clone();
     let views: Vec<TextureView> = textures
@@ -967,15 +941,13 @@ fn render(
         timings,
         tick: gpu.tick,
         asked,
-        // one pass reading the clock animates the whole chain, see ADR 0006
         animated: built.iter().any(Built::animated),
         held: true,
     };
 
     match show(gpu, &mut flight, submitted) {
         Ok(shown) => finish(shown),
-        // a failure can leave a buffer mapped, so drop the pool rather than
-        // unmap it
+        // Drop the pool on failure because a readback buffer may still be mapped.
         Err(error) => {
             drop(flight.take());
             lease.discard();
@@ -1135,7 +1107,6 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         assert_eq!(preview.size, size);
         assert_eq!(bytes.len(), 300 * 200 * 4, "padding should be stripped");
         assert_eq!(preview.readback_bytes, 1280 * 200);
-        // the gradient starts blue on the left and ends amber on the right
         let last = bytes.len() - 4;
         assert!(bytes[0] > bytes[2], "left edge should be blue");
         assert!(bytes[last + 2] > bytes[last], "right edge should be amber");
@@ -1237,7 +1208,6 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
         assert_eq!(bytes[3], 255);
     }
 
-    // every slot is bound, so a shader can sample one the graph left empty
     #[test]
     #[ignore = "requires a native GPU adapter"]
     fn an_unconnected_slot_reads_as_a_blank_frame() {
@@ -1250,7 +1220,6 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
             .render(&[lone], 0.0, DEFAULT_SIZE)
             .unwrap();
         let bytes = preview.image.as_bytes(0).unwrap();
-        // inverting a blank frame is white
         assert_eq!(bytes[..4], [255, 255, 255, 255]);
     }
 
@@ -1290,7 +1259,6 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
                 source: project.pass_source(*pass).unwrap().to_owned(),
                 params: project.params_for(*pass).to_vec(),
                 stage: Stage::Render {
-                    // the second pass reads the first on slot 1
                     inputs: index
                         .checked_sub(1)
                         .map_or_else(Vec::new, |from| vec![Source::Pass(from)]),
@@ -1302,7 +1270,6 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
         let preview = settled(&renderer, &passes, 0.6, DEFAULT_SIZE).unwrap();
         assert!(preview.animated, "the rings read the clock");
 
-        // the blur spreads the rings, so it is not the frame the rings drew
         let alone = settled(&renderer, &passes[..1], 0.6, DEFAULT_SIZE)
             .unwrap()
             .image
@@ -1354,8 +1321,6 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         assert_eq!(bytes[..4], [0, 0, 0, 255], "the buffer was not read");
     }
 
-    // an Output a compute pass feeds has no frame of its own, so the built-in
-    // colour map is what makes one
     #[test]
     #[ignore = "requires a native GPU adapter"]
     fn a_compute_pass_at_the_output_is_coloured_in() {
@@ -1374,8 +1339,6 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         );
         assert!(bytes.chunks(4).all(|pixel| pixel[3] == 255));
 
-        // the values are a function of the element count, so a smaller buffer
-        // is a different picture rather than the same one scaled
         let fewer = renderer.render(&[filling(64)], 0.0, DEFAULT_SIZE).unwrap();
         assert_ne!(bytes, fewer.image.as_bytes(0).unwrap());
     }
@@ -1439,10 +1402,8 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         assert!(error.message.starts_with("Compute Pass 1: "), "{error}");
         assert!(error.message.contains("workgroups"), "{error}");
         assert_eq!(error.at, Some(0));
-        // a hidden preview compiles for the diagnostic, so it says the same
         assert_eq!(renderer.validate(&[lone]).err(), Some(error));
 
-        // the same count in the groups the starter declares still runs
         assert!(
             renderer
                 .render(&[filling(ELEMENTS_MAX)], 0.0, DEFAULT_SIZE)
@@ -1463,8 +1424,6 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         assert_eq!(error.at, Some(0));
     }
 
-    // timing is reported a pass the caller named, so a chain the executor
-    // lengthened still lines up with the cards the graph drew
     #[test]
     #[ignore = "requires a native GPU adapter"]
     fn each_pass_is_timed_on_a_gpu_that_can_measure_one() {
@@ -1486,8 +1445,6 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
             "every pass measured as instant: {spans:?}"
         );
 
-        // the colour map appended past a compute Output is not a card of its
-        // own, so its time folds into the pass whose buffer it showed
         let coloured = renderer
             .render(&[filling(4096)], 0.0, DEFAULT_SIZE)
             .unwrap();
@@ -1552,8 +1509,6 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
         // gpui reads these bytes in bgra order, so red arrives last
         assert_eq!(bytes[..4], [0, 0, 255, 255], "the image was not sampled");
 
-        // and a file nothing has read reads blank, so a slot whose image
-        // failed to decode still renders rather than failing the frame
         let mut missing = sampling();
         missing.stage = Stage::Render {
             inputs: vec![Source::Image(directory.path().join("absent.png"))],
@@ -1731,7 +1686,6 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
         };
         let red = frame(1.0);
         let green = frame(0.0);
-        // gpui reads these bytes in bgra order
         assert_eq!(red[..4], [0, 0, 255, 255], "params.red should fill it");
         assert_eq!(green[..4], [0, 255, 0, 255]);
     }
@@ -1767,7 +1721,6 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
                 .unwrap()
                 .to_vec()
         };
-        // nothing was in flight, so the first call waits for its own frame
         let cold = frame(0.25);
         assert_eq!(
             cold,

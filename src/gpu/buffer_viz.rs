@@ -10,8 +10,7 @@ use super::{
 /// What the colour map calls the element count it was handed.
 const COUNT: &str = "count";
 
-// the buffer is laid out row-major over as square a grid as its count allows,
-// so every element is on screen rather than smeared along one axis
+// Lay out the buffer row-major in a nearly square grid.
 const BODY: &str = r"
 struct Params {
     count: f32,

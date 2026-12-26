@@ -135,7 +135,6 @@ mod tests {
     /// the last shader is the one the Output reads.
     fn chain(wiring: &[&[ShaderId]]) -> Project {
         let mut project = Project::new();
-        // `Project::new` already holds shader 1
         while project.shaders().count() < wiring.len() {
             project.add_shader().unwrap();
         }
@@ -206,7 +205,6 @@ mod tests {
         project.remove_shader(orphan);
         assert_eq!(project.passes(), Ok(before));
 
-        // one the chain does reach is a different render
         project.remove_shader(1);
         assert_eq!(project.passes(), Ok(shaders(&[2])));
     }

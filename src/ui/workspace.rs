@@ -76,7 +76,6 @@ impl Workspace {
         self.diagnostic = None;
         self.blamed = None;
         self.frame_rate = None;
-        // restarting the clock makes Run visible on an animated shader
         self.clock = Instant::now();
         self.panel.visible = true;
         self.start_preview(Start::Immediate, window, cx);

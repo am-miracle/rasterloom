@@ -22,7 +22,6 @@ macro_rules! icons {
     };
 }
 
-// Zed's icon set (Lucide, ISC — see assets/icons/LICENSES), tuned for gpui's svg element
 const ICONS: &[(&str, &[u8])] = icons![
     "blocks.svg",
     "check.svg",
@@ -44,15 +43,12 @@ const ICONS: &[(&str, &[u8])] = icons![
     "warning.svg",
 ];
 
-/// The window and workspace Quit consults before quitting.
 type OpenWorkspace = Rc<RefCell<Option<(AnyWindowHandle, WeakEntity<Workspace>)>>>;
 
-/// Quits Rasterloom.
 #[derive(Clone, Debug, Default, PartialEq, Eq, gpui::Action)]
 #[action(namespace = rasterloom)]
 pub(crate) struct Quit;
 
-// bundled so the UI reads the same on every machine
 const FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/Inter-Regular.ttf"),
     include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
@@ -92,7 +88,6 @@ fn main() {
         {
             eprintln!("Rasterloom could not load its bundled fonts: {error}");
         }
-        // filled in below, so Quit can ask about unsaved work first
         let open: OpenWorkspace = Rc::default();
         let quitting = Rc::clone(&open);
         cx.on_action(move |_: &Quit, cx: &mut App| {
@@ -108,7 +103,6 @@ fn main() {
                             .update(cx, |workspace, cx| workspace.can_close(window, cx))
                             .unwrap_or(true)
                     })
-                    // no window, no draft to protect
                     .unwrap_or(true);
                 if close {
                     cx.quit();
