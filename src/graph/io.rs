@@ -103,9 +103,10 @@ mod tests {
     #[test]
     fn an_image_beside_the_project_is_stored_relative_to_it() {
         let directory = tempfile::tempdir().unwrap();
+        let other_directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("graph.json");
         let beside = directory.path().join("noise.png");
-        let elsewhere = PathBuf::from("/tmp/rasterloom-elsewhere.png");
+        let elsewhere = other_directory.path().join("elsewhere.png");
         let mut project = Project::new();
         let near = project.add_texture().unwrap();
         let far = project.add_texture().unwrap();
@@ -114,10 +115,15 @@ mod tests {
         project.save(&path).unwrap();
 
         let written = fs::read_to_string(&path).unwrap();
-        assert!(written.contains("\"noise.png\""), "{written}");
-        assert!(
-            written.contains(&elsewhere.to_string_lossy().into_owned()),
-            "a file somewhere else keeps its own path: {written}"
+        let stored = Project::parse(&written).unwrap();
+        assert_eq!(
+            stored.texture_path(near).map(PathBuf::from),
+            Some(PathBuf::from("noise.png"))
+        );
+        assert_eq!(
+            stored.texture_path(far).map(PathBuf::from),
+            Some(elsewhere.clone()),
+            "a file elsewhere keeps its absolute path"
         );
 
         let reopened = Project::open(&path).unwrap();
