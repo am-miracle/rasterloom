@@ -30,7 +30,7 @@ fn vs_main(@builtin(vertex_index) index: u32) -> Vertex {
 
 // group 1 holds the frames a pass reads: one sampler, then a texture per slot
 pub(super) const SAMPLER_BINDING: u32 = 0;
-/// What a shader calls the sampler and the frames it reads, see ADR 0008.
+/// Name of the sampler exposed to WGSL.
 pub(crate) const SAMPLER_NAME: &str = "frame_sampler";
 pub(crate) const INPUT_PREFIX: &str = "input";
 

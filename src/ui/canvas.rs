@@ -575,11 +575,7 @@ impl Workspace {
         })
     }
 
-    /// A rewired graph renders a different chain, so the preview starts over.
-    ///
-    /// Unless the chain it would run is the one already published: deleting a
-    /// card no chain reaches changes the graph without changing the render, and
-    /// the frame on screen is still that render's own, see ADR 0003.
+    /// Records the edit and resets the preview when the render chain changes.
     fn graph_changed(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.record(Edit::Structure);
         self.republish(window, cx);
@@ -599,10 +595,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// A pass's own setting changed rather than the shape of the graph: the
-    /// chain still runs the same cards, so the frame on screen stays until the
-    /// next one replaces it, as a slider's does. An edit the GPU then refuses
-    /// leaves that frame up with the error beneath it, see ADR 0003.
+    /// Publishes a pass edit while keeping the last successful frame visible.
     pub(super) fn pass_changed(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         drop(self.publish_passes());
         // a render already in flight picks the new plan up itself

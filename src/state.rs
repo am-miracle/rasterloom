@@ -26,9 +26,7 @@ pub(crate) enum Loaded {
     Failed,
 }
 
-/// One Image node's file and what reading it came to. Held beside the project
-/// rather than in it, so comparing two projects stays the cheap thing the
-/// unsaved check and the republish both lean on, see ADR 0013.
+/// Image load state kept outside the project so it doesn't affect equality checks.
 pub(crate) struct Imported {
     pub(crate) path: String,
     pub(crate) state: Loaded,

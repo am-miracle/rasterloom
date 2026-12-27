@@ -221,7 +221,7 @@ impl Workspace {
             if start == Start::Debounced {
                 cx.background_executor().timer(DEBOUNCE).await;
             }
-            // deadlines, not sleeps, hold the interval ADR 0006 asks for
+            // Deadlines keep render time from extending the frame interval.
             let mut deadline = Instant::now();
             let mut published: Option<Instant> = None;
             loop {

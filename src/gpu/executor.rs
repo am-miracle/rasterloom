@@ -1295,8 +1295,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
     #[test]
     #[ignore = "requires a native GPU adapter"]
     fn a_shader_reads_the_buffer_a_compute_pass_filled() {
-        // spelled out as an author would write it, see ADR 0010: the executor
-        // has to bind what the docs promise, not only what it generates
+        // Check an explicit WGSL binding against the executor's layout.
         let reading = Pass {
             label: "Read".to_owned(),
             source: "@group(2) @binding(0) var<storage, read> values: array<f32>;
@@ -1554,8 +1553,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
     #[ignore = "a measurement, not a check: run with --nocapture to read it"]
     fn where_a_frame_spends_its_time() {
         let renderer = PreviewRenderer::default();
-        // animated, which is the preview that is pipelined and so the one whose
-        // cost the frame budget is spent against, see ADR 0014
+        // Measure the pipelined path with an animated shader.
         let gradient = r"
 struct Globals {
     time: f32,
@@ -1690,9 +1688,6 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
         assert_eq!(green[..4], [0, 255, 0, 255]);
     }
 
-    /// The pipelining of ADR 0014. That a still graph is *not* a frame behind
-    /// is what `a_shader_reads_the_params_it_was_given` already asserts, since
-    /// it reads exact colours back one param change at a time.
     #[test]
     #[ignore = "requires a native GPU adapter"]
     fn an_animated_preview_hands_back_the_frame_before_it() {
